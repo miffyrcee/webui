@@ -1,17 +1,31 @@
 //! 进程引导：环境装配、状态接线与端口监听。
 
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use quectel_webui::{
     actor::hardware_task,
+    atcmd::{ATCMD_SUBCOMMAND, run_cli},
     backend::{HardwareBackend, MockBackend, RealBackend},
     config::AppConfig,
     logger::{init_log_worker, log_worker_task, push_log},
     web::{build_router, serve::serve_web, state::AppState},
 };
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // 优先拦截内置 `atcmd` 子命令，避免启动 Tokio 运行时与 TLS 初始化开销
+    if args.first().and_then(|a| a.to_str()) == Some(ATCMD_SUBCOMMAND) {
+        std::process::exit(run_cli(args.into_iter().skip(1)));
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_server())
+}
+
+async fn run_server() -> anyhow::Result<()> {
     // 注册纯 Rust 的 RustCrypto 为全局 TLS Provider（关键：避免拉取 aws-lc-rs/ring C 依赖）
     rustls_rustcrypto::provider()
         .install_default()

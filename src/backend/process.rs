@@ -1,48 +1,56 @@
-//! `atcmd_rs` 子进程 IO 驱动与 AT 响应通用处理（零锁 — Actor 串行化保证互斥）。
+//! 内置 `atcmd` 子命令进程 IO 驱动与 AT 响应通用处理（零锁 — Actor 串行化保证互斥）。
 
 use std::time::Duration;
 
 use serde::Serialize;
 
 use crate::at::{decode_hex_ucs2, parser::ParsedLine};
+use crate::atcmd::ATCMD_SUBCOMMAND;
 use crate::logger::push_log;
 
-/// 串口助手子进程名（Windows 需带 .exe 后缀）
-#[cfg(windows)]
-const EXE_NAME: &str = "atcmd_rs.exe";
-#[cfg(not(windows))]
-const EXE_NAME: &str = "atcmd_rs";
+/// 构造调用自身进程 `atcmd` 子命令的参数列表（便于单元测试校验）
+pub fn build_atcmd_args(
+    serial_path: &str,
+    cmd: &str,
+    sms_message: Option<&str>,
+    hex_body: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        ATCMD_SUBCOMMAND.to_string(),
+        "-p".to_string(),
+        serial_path.to_string(),
+    ];
+    if let Some(message) = sms_message {
+        args.push("--message".to_string());
+        args.push(message.to_string());
+    }
+    if let Some(hex) = hex_body {
+        args.push("--hex-body".to_string());
+        args.push(hex.to_string());
+    }
+    args.push("--".to_string());
+    args.push(cmd.to_string());
+    args
+}
 
-pub fn spawn_atcmd_rs(
+pub fn spawn_atcmd(
     serial_path: &str,
     cmd: &str,
     sms_message: Option<&str>,
     hex_body: Option<&str>,
 ) -> Result<tokio::process::Child, String> {
-    // 优先取与本进程同目录的 atcmd_rs：cargo 会把同 crate 的两个 bin 输出到同一
-    // 目录（target/debug 或 target/release），部署时也常整体拷贝。
-    // 之前的裸 "atcmd_rs" 只能靠系统 PATH 解析，换个部署路径就 "启动失败"。
-    let bin_path = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(EXE_NAME)))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| std::path::PathBuf::from(EXE_NAME));
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("获取当前可执行文件路径失败: {}", e))?;
+    let args = build_atcmd_args(serial_path, cmd, sms_message, hex_body);
 
-    let mut command = tokio::process::Command::new(bin_path);
-    command.arg("-p").arg(serial_path);
-    if let Some(message) = sms_message {
-        command.arg("--message").arg(message);
-    }
-    if let Some(hex) = hex_body {
-        command.arg("--hex-body").arg(hex);
-    }
+    let mut command = tokio::process::Command::new(exe_path);
     command
-        .arg(cmd)
+        .args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|e| format!("atcmd_rs启动失败: {}", e))
+        .map_err(|e| format!("atcmd子进程启动失败: {}", e))
 }
 
 /// IMEI (AT+EGMR) 响应解析结果
@@ -126,18 +134,18 @@ pub async fn send_at_command_inner_with_options(
 ) -> Result<String, String> {
     let start = std::time::Instant::now();
 
-    let child = spawn_atcmd_rs(serial_path, cmd, sms_message, hex_body)?;
+    let child = spawn_atcmd(serial_path, cmd, sms_message, hex_body)?;
 
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => output,
-        Ok(Err(e)) => return Err(format!("atcmd_rs执行失败: {}", e)),
+        Ok(Err(e)) => return Err(format!("atcmd子进程执行失败: {}", e)),
         Err(_) => return Err(format!("AT命令超时({}s): {}", timeout.as_secs(), cmd)),
     };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
-            "atcmd_rs失败 (exit={}): {}",
+            "atcmd子进程失败 (exit={}): {}",
             output.status,
             stderr.trim()
         ));
@@ -189,7 +197,7 @@ pub async fn send_sms_command_inner(
     hex_body: Option<&str>,
 ) -> Result<String, String> {
     // 当使用 hex_body（UCS2 原始字节）时，不传递 sms_message，
-    // 避免 atcmd_rs 的 --message 抢占 `>` prompt 导致 hex_body 被跳过
+    // 避免 atcmd 子命令的 --message 抢占 `>` prompt 导致 hex_body 被跳过
     let sms_message = if hex_body.is_some() {
         None
     } else {
@@ -538,5 +546,37 @@ mod tests {
             Some(2)
         );
         assert_eq!(parse_qcfg_usbnet("OK\r\n"), None);
+    }
+
+    #[test]
+    fn build_atcmd_args_variants() {
+        assert_eq!(
+            build_atcmd_args("/dev/smd11", "AT+CSQ", None, None),
+            vec!["atcmd", "-p", "/dev/smd11", "--", "AT+CSQ"]
+        );
+        assert_eq!(
+            build_atcmd_args("/dev/smd11", "AT+CMGS=\"10086\"", Some("hi"), None),
+            vec![
+                "atcmd",
+                "-p",
+                "/dev/smd11",
+                "--message",
+                "hi",
+                "--",
+                "AT+CMGS=\"10086\""
+            ]
+        );
+        assert_eq!(
+            build_atcmd_args("/dev/smd11", "AT+CMGS=10", None, Some("4F60597D")),
+            vec![
+                "atcmd",
+                "-p",
+                "/dev/smd11",
+                "--hex-body",
+                "4F60597D",
+                "--",
+                "AT+CMGS=10"
+            ]
+        );
     }
 }

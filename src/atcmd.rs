@@ -1,7 +1,18 @@
-use clap::Parser;
+//! 内置 AT 命令串口收发助手（通过 `quectel-webui atcmd ...` 子命令调用）。
+//!
+//! 将原独立的 `atcmd_rs` 二进制并入主程序：
+//! - 部署时只需单个可执行文件，彻底消除 PATH / 同目录查找失败问题；
+//! - 主进程在 `main()` 入口优先拦截 `atcmd` 子命令，跳过 Tokio 运行时与 TLS 初始化，
+//!   在嵌入式 ARMv7 模组上保持极低的子进程启动开销。
+
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
-use std::process;
+
+use clap::Parser;
+
+/// 子进程调用模式使用的子命令名
+pub const ATCMD_SUBCOMMAND: &str = "atcmd";
 
 // 终止符列表（纯 ASCII，支持字节切片零分配匹配）
 const EXACT_TERMINATORS: &[&[u8]] = &[
@@ -44,8 +55,8 @@ fn line_is_terminator(line: &[u8]) -> bool {
         || PREFIX_TERMINATORS.iter().any(|&t| trimmed.starts_with(t))
 }
 
-#[derive(Parser)]
-#[command(name = "atcmd_rs", about = "AT command tool for Quectel modem")]
+#[derive(Parser, Debug)]
+#[command(name = "quectel-webui atcmd", about = "AT command helper for Quectel modem")]
 struct Cli {
     /// AT command to send to the modem
     at_command: String,
@@ -63,8 +74,23 @@ struct Cli {
     device_path: String,
 }
 
-fn main() {
-    let cli = Cli::parse();
+/// 以同步 CLI 模式运行 AT 助手，返回进程退出码（0 表示成功）。
+/// `args` 应为 `atcmd` 子命令之后的全部参数。
+pub fn run_cli<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let iter = std::iter::once(OsString::from("quectel-webui atcmd"))
+        .chain(args.into_iter().map(Into::into));
+
+    let cli = match Cli::try_parse_from(iter) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            return e.exit_code();
+        }
+    };
 
     // Qualcomm SMD 字符设备不支持 O_NONBLOCK 标志。
     // 尝试以非阻塞模式打开会导致 read() 行为不可控，无法通过 WouldBlock 实现非阻塞轮询。
@@ -79,7 +105,7 @@ fn main() {
         Ok(f) => f,
         Err(e) => {
             eprintln!("open({}) failed: {}", cli.device_path, e);
-            process::exit(1);
+            return 1;
         }
     };
 
@@ -87,18 +113,24 @@ fn main() {
     cmd_buf.extend_from_slice(b"\r\n");
     if let Err(e) = file.write_all(&cmd_buf) {
         eprintln!("failed to send '{}' to modem: {}", cli.at_command, e);
-        process::exit(1);
+        return 1;
     }
     let _ = file.flush();
 
     if let Err(e) = run_io(&mut file, cli.sms_message.as_deref(), cli.hex_body.as_deref()) {
         eprintln!("I/O error: {}", e);
-        process::exit(1);
+        return 1;
     }
+
+    0
 }
 
 /// 核心 I/O 读写循环
-fn run_io(device: &mut (impl Read + Write), sms_message: Option<&str>, hex_body: Option<&str>) -> io::Result<()> {
+fn run_io(
+    device: &mut (impl Read + Write),
+    sms_message: Option<&str>,
+    hex_body: Option<&str>,
+) -> io::Result<()> {
     // 增大读取缓冲区到 4096 字节，提高接收大量短信时的读取效率
     let mut read_buf = [0_u8; 4096];
     let mut line = Vec::with_capacity(512);
@@ -226,6 +258,26 @@ mod tests {
         assert!(!line_is_terminator(b""));
         assert!(!line_is_terminator(b"\r\n"));
         assert!(!line_is_terminator(b" \r\n"));
+    }
+
+    // ─── CLI 参数解析测试 ───
+
+    #[test]
+    fn test_cli_parse_with_separator() {
+        let cli = Cli::try_parse_from([
+            "quectel-webui atcmd",
+            "-p",
+            "/dev/smd11",
+            "--hex-body",
+            "4F60597D",
+            "--",
+            "AT+CMGS=10",
+        ])
+        .unwrap();
+        assert_eq!(cli.device_path, "/dev/smd11");
+        assert_eq!(cli.hex_body.as_deref(), Some("4F60597D"));
+        assert_eq!(cli.at_command, "AT+CMGS=10");
+        assert!(cli.sms_message.is_none());
     }
 
     // ─── 模拟缺失 \n 时的正常终止 ───

@@ -4,6 +4,7 @@
 
 pub mod actor;
 pub mod at;
+pub mod atcmd;
 pub mod auth;
 pub mod backend;
 pub mod config;

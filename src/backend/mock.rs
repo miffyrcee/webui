@@ -160,6 +160,7 @@ impl HardwareBackend for MockBackend {
     }
 
     async fn set_usb_net_mode(&self, mode: u8) -> Result<String, String> {
+        crate::backend::validation::validate_usb_net_mode(self.device_profile(), mode)?;
         push_log(
             "MOCK",
             "USB",
@@ -179,12 +180,7 @@ impl HardwareBackend for MockBackend {
     }
 
     async fn set_sim_slot(&self, slot: u32) -> Result<String, String> {
-        if !self.device_profile().dual_sim && slot != 1 {
-            return Err(format!(
-                "当前模组 ({}) 仅支持单 SIM 卡槽 (SIM 1)",
-                self.device_profile().name
-            ));
-        }
+        crate::backend::validation::validate_sim_slot(self.device_profile(), slot)?;
         push_log("MOCK", "SIM", &format!("Mock: 切换 SIM 卡槽为 {}", slot));
         Ok("OK\r\n".to_string())
     }

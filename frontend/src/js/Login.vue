@@ -12,6 +12,7 @@
  */
 import { ref, onMounted } from 'vue';
 import { sha256 } from './sha256.js';
+import { THEME_STORAGE_KEY, applyDocumentTheme, resolveInitialTheme } from './utils.js';
 
 const username = ref('admin');
 const password = ref('');
@@ -21,18 +22,15 @@ const submitting = ref(false);
 const isDark = ref(true);
 const deviceBadge = ref('5G MODEM');
 
-const THEME_KEY = 'theme';
-
 function applyTheme(dark) {
   isDark.value = dark;
-  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-  document.documentElement.classList.toggle('dark', dark);
+  applyDocumentTheme(dark ? 'dark' : 'light');
 }
 
 function toggleTheme() {
   const dark = !isDark.value;
   applyTheme(dark);
-  localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
+  localStorage.setItem(THEME_STORAGE_KEY, dark ? 'dark' : 'light');
 }
 
 async function submit() {
@@ -76,9 +74,7 @@ async function submit() {
 }
 
 onMounted(() => {
-  const saved = localStorage.getItem(THEME_KEY);
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  applyTheme(saved === 'dark' || (!saved && prefersDark));
+  applyTheme(resolveInitialTheme() === 'dark');
 
   // 预取模组标识用于动态展示设备徽章（RM502Q-AE / RM520N）
   fetch('/api/get_nonce')

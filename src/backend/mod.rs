@@ -3,6 +3,7 @@
 pub mod mock;
 pub mod process;
 pub mod real;
+pub mod validation;
 
 use crate::actor::action::DiagnosticType;
 use crate::actor::telemetry::TelemetryData;
@@ -10,6 +11,7 @@ use crate::actor::telemetry::TelemetryData;
 pub use self::mock::MockBackend;
 pub use self::process::*;
 pub use self::real::RealBackend;
+pub use self::validation::{build_cell_lock_commands, validate_sim_slot, validate_usb_net_mode};
 
 /// 设备信息（HardwareBackend::read_device_info 返回值）
 #[derive(Default)]

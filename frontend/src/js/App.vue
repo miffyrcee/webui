@@ -15,45 +15,20 @@ import {
 } from './contract.js';
 import { createWs } from './ws.js';
 import { btnVariants, cardVariants, badgeVariants, inputVariants } from './cva.js';
-
-// ---- 常量 ----
-const MODE_NAMES = {
-  0: 'RMNET (QMI)',
-  1: 'ECM (Linux/Mac 免驱)',
-  2: 'MBIM (Win10/11 原生)',
-  3: 'RNDIS (Windows 免驱)',
-  4: 'NCM (SDX55)',
-  5: 'NCM (SDX62 高速网卡)',
-};
-
-const TAB_META = {
-  dashboard: { title: '仪表盘', sub: '实时遥测与射频概览' },
-  network: { title: '蜂窝与射频', sub: '接入配置、锁频锁区与诊断' },
-  sms: { title: '短信中心', sub: '收件箱与短信发送' },
-  usb: { title: 'USB 配置', sub: '枚举协议与网卡模式' },
-  logs: { title: '系统日志', sub: '后端实时环形日志' },
-};
-
-const SPEC_LABELS = {
-  manufacturer: '制造商',
-  model: '模组型号',
-  firmwareVersion: '固件版本',
-  imei: 'IMEI',
-  serial: '序列号',
-  simStatus: 'SIM 状态',
-  hwVersion: '硬件版本',
-  moduleType: '模块类型',
-  imsi: 'IMSI',
-  iccid: 'ICCID',
-  phone: '本机号码',
-  netStatus: '注册状态',
-  signal: '信号强度',
-  temperature: '温度',
-  bands: '支持频段',
-  maxRate: '理论速率',
-  volte: 'VoLTE',
-  gnss: 'GNSS 定位',
-};
+import {
+  MODE_NAMES,
+  TAB_META,
+  SPEC_LABELS,
+  APN_PRESETS,
+  QUICK_AT_COMMANDS,
+} from './constants.js';
+import {
+  THEME_STORAGE_KEY,
+  applyDocumentTheme,
+  resolveInitialTheme,
+  resolveUsbGridClass,
+  copyText,
+} from './utils.js';
 
 // ---- 全局响应式状态 ----
 const device = reactive(normalizeDeviceProfile(null));
@@ -177,50 +152,9 @@ const availableUsbModes = computed(() => filterUsbModes(device.supported_usb_mod
 
 const currentTabMeta = computed(() => TAB_META[ui.currentTab] || { title: ui.currentTab, sub: '' });
 
-const usbGridClass = computed(() => {
-  const n = availableUsbModes.value.length;
-  if (n <= 4) return 'grid-cols-2 lg:grid-cols-4';
-  if (n === 5) return 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5';
-  return 'grid-cols-2 sm:grid-cols-3';
-});
+const usbGridClass = computed(() => resolveUsbGridClass(availableUsbModes.value.length));
 
 // ---- 工具函数 ----
-
-/**
- * 写入剪贴板，返回是否**真的**写成功。
- *
- * 优先异步 Clipboard API —— 它只在安全上下文可用，本服务常以明文 HTTP
- * 暴露，此时 navigator.clipboard 直接是 undefined。旧实现
- * `navigator.clipboard?.writeText().catch(()=>{})` 把这两种失败都吞掉，
- * 然后无条件弹出「已复制」，是典型的假成功提示。故补一条隐藏 textarea +
- * execCommand('copy') 的回退路径，两条路都失败则由调用方如实报错。
- */
-async function copyText(text) {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // 权限被拒 / 非聚焦文档等，继续走下面的回退路径
-    }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.top = '-9999px';
-    document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, text.length);
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 let copyToastTimer = null;
 
 async function showCopy(text) {
@@ -241,10 +175,8 @@ async function showCopy(text) {
 }
 
 function toggleTheme() {
-  ui.theme = ui.theme === 'dark' ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', ui.theme);
-  document.documentElement.classList.toggle('dark', ui.theme === 'dark');
-  localStorage.setItem('theme', ui.theme);
+  ui.theme = applyDocumentTheme(ui.theme === 'dark' ? 'light' : 'dark');
+  localStorage.setItem(THEME_STORAGE_KEY, ui.theme);
 }
 
 function switchTab(tab) {
@@ -520,11 +452,7 @@ function refreshBackendLogs() {
 
 // ---- 生命周期挂载与路由绑定 ----
 onMounted(() => {
-  const saved = localStorage.getItem('theme');
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  ui.theme = saved || (prefersDark ? 'dark' : 'light');
-  document.documentElement.setAttribute('data-theme', ui.theme);
-  document.documentElement.classList.toggle('dark', ui.theme === 'dark');
+  ui.theme = applyDocumentTheme(resolveInitialTheme());
 
   const HANDLERS = {
     [TYPES.STATIC_INFO]: (data) => {
@@ -1108,15 +1036,9 @@ onMounted(() => {
             <div :class="cardVariants()" class="p-4 space-y-3">
               <div class="font-bold text-xs uppercase text-primary border-b border-base-300 pb-2">APN 拨号接入配置</div>
               <select v-model="net.apnPreset" @change="onApnPresetChange" class="select select-bordered select-sm w-full">
-                <option value="custom">自定义输入 (Custom)...</option>
-                <option value="3gnet">中国联通 - 3gnet</option>
-                <option value="wonet">中国联通 - wonet (5G)</option>
-                <option value="ctnet">中国电信 - ctnet</option>
-                <option value="ctlte">中国电信 - ctlte</option>
-                <option value="cmnet">中国移动 - cmnet</option>
-                <option value="cmiot">中国移动 - cmiot</option>
-                <option value="cbnet">中国广电 - cbnet</option>
-                <option value="ims">IMS 专网 - ims</option>
+                <option v-for="preset in APN_PRESETS" :key="preset.value" :value="preset.value">
+                  {{ preset.label }}
+                </option>
               </select>
               <input v-model="net.apnForm.apn" placeholder="APN 接入点 (如 3gnet)" :class="inputVariants()" />
               <input v-model="net.apnForm.user" placeholder="用户名（可选）" :class="inputVariants()" />
@@ -1405,11 +1327,15 @@ onMounted(() => {
               </button>
             </div>
             <div class="flex flex-wrap gap-1.5 pt-1 text-xs">
-              <button type="button" class="btn btn-ghost btn-xs border border-base-300" @click="sendManualAt('AT+CSQ')">信号 CSQ</button>
-              <button type="button" class="btn btn-ghost btn-xs border border-base-300" @click="sendManualAt('AT+COPS?')">运营商 COPS?</button>
-              <button type="button" class="btn btn-ghost btn-xs border border-base-300" @click="sendManualAt('AT+CGPADDR')">IP CGPADDR</button>
-              <button type="button" class="btn btn-ghost btn-xs border border-base-300" @click="sendManualAt('AT+QENG=&quot;servingcell&quot;')">服务小区 QENG</button>
-              <button type="button" class="btn btn-ghost btn-xs border border-base-300" @click="sendManualAt('AT+CFUN=1,1')">重启 CFUN=1,1</button>
+              <button
+                v-for="item in QUICK_AT_COMMANDS"
+                :key="item.cmd"
+                type="button"
+                class="btn btn-ghost btn-xs border border-base-300"
+                @click="sendManualAt(item.cmd)"
+              >
+                {{ item.label }}
+              </button>
             </div>
           </div>
         </div>

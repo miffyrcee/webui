@@ -198,3 +198,21 @@ test('normalizeDeviceProfile 缺省值兜底', () => {
   assert.ok(fallback.nr_bands.includes('78'));
   assert.ok(fallback.lte_bands.includes('3'));
 });
+
+test('resolveUsbGridClass 依据模式数量返回平衡网格类名', async () => {
+  const { resolveUsbGridClass } = await import('../src/js/utils.js');
+  assert.equal(resolveUsbGridClass(4), 'grid-cols-2 lg:grid-cols-4');
+  assert.equal(resolveUsbGridClass(5), 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5');
+  assert.equal(resolveUsbGridClass(6), 'grid-cols-2 sm:grid-cols-3');
+});
+
+test('constants.js 预设与标签完整性', async () => {
+  const { APN_PRESETS, QUICK_AT_COMMANDS, TAB_META, SPEC_LABELS, MODE_NAMES } = await import(
+    '../src/js/constants.js'
+  );
+  assert.equal(APN_PRESETS[0].value, 'custom');
+  assert.ok(QUICK_AT_COMMANDS.some((item) => item.cmd === 'AT+CSQ'));
+  assert.deepEqual(Object.keys(TAB_META), ['dashboard', 'network', 'sms', 'usb', 'logs']);
+  assert.ok(SPEC_LABELS.imei && SPEC_LABELS.firmwareVersion);
+  assert.ok(MODE_NAMES[0] && MODE_NAMES[5]);
+});

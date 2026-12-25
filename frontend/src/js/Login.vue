@@ -18,6 +18,7 @@ const password = ref('');
 const errorText = ref('');
 const submitting = ref(false);
 const isDark = ref(true);
+const deviceBadge = ref('5G MODEM');
 
 const THEME_KEY = 'theme';
 
@@ -45,7 +46,8 @@ async function submit() {
   try {
     const nonceResp = await fetch('/api/get_nonce');
     if (!nonceResp.ok) throw new Error('无法获取服务端随机数');
-    const { nonce } = await nonceResp.json();
+    const { nonce, device_badge } = await nonceResp.json();
+    if (device_badge) deviceBadge.value = device_badge;
 
     const passHash = await sha256(password.value);
     const response = await sha256(nonce + username.value.trim() + passHash);
@@ -73,6 +75,17 @@ onMounted(() => {
   const saved = localStorage.getItem(THEME_KEY);
   const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
   applyTheme(saved === 'dark' || (!saved && prefersDark));
+
+  // 预取模组标识用于动态展示设备徽章（RM502Q-AE / RM520N）
+  fetch('/api/get_nonce')
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => {
+      if (d?.device_badge) {
+        deviceBadge.value = d.device_badge;
+        document.title = `登录 - ${d.device_badge} 5G WebUI`;
+      }
+    })
+    .catch(() => {});
 });
 </script>
 
@@ -101,7 +114,7 @@ onMounted(() => {
     <div class="text-center mb-7">
       <div class="inline-flex items-center justify-center gap-2 mb-1.5">
         <span class="text-[26px] font-black tracking-wider bg-gradient-to-r from-indigo-500 to-purple-500 bg-clip-text text-transparent">Argon</span>
-        <span class="text-[10px] font-bold tracking-wider px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-400">RM520N</span>
+        <span class="text-[10px] font-bold tracking-wider px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-400">{{ deviceBadge }}</span>
       </div>
       <p class="text-[11px] font-semibold tracking-[1.5px] uppercase text-slate-400 dark:text-slate-400 m-0">5G NR CELLULAR CONTROL CENTER</p>
     </div>

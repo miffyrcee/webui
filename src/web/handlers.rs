@@ -47,6 +47,7 @@ pub struct LoginPayload {
 #[derive(Serialize)]
 pub struct NonceResponse {
     pub nonce: String,
+    pub device_badge: &'static str,
 }
 
 /// 从请求头中提取客户端 IP
@@ -64,7 +65,10 @@ pub fn client_ip(headers: &HeaderMap) -> String {
 /// 获取一次性动态随机数（Nonce）：GET /api/get_nonce
 pub async fn get_nonce_handler(State(state): State<Arc<AppState>>) -> Json<NonceResponse> {
     let nonce = generate_stateless_nonce(&state.jwt_secret);
-    Json(NonceResponse { nonce })
+    Json(NonceResponse {
+        nonce,
+        device_badge: state.device_profile.badge,
+    })
 }
 
 pub async fn index_handler(

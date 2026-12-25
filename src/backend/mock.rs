@@ -173,11 +173,18 @@ impl HardwareBackend for MockBackend {
         Ok(serde_json::json!({
             "usbnet_mode": 1,
             "usbnet_name": "ECM (Linux/Mac免驱) [MOCK]",
-            "usbnet_supported": true
+            "usbnet_supported": true,
+            "supported_modes": self.device_profile().supported_usb_modes
         }))
     }
 
     async fn set_sim_slot(&self, slot: u32) -> Result<String, String> {
+        if !self.device_profile().dual_sim && slot != 1 {
+            return Err(format!(
+                "当前模组 ({}) 仅支持单 SIM 卡槽 (SIM 1)",
+                self.device_profile().name
+            ));
+        }
         push_log("MOCK", "SIM", &format!("Mock: 切换 SIM 卡槽为 {}", slot));
         Ok("OK\r\n".to_string())
     }
@@ -197,8 +204,12 @@ impl HardwareBackend for MockBackend {
 
     async fn read_static_info(&self) -> (String, String, String, String) {
         push_log("MOCK", "System", "Mock: 获取静态信息");
+        let fw = match self.device_profile().id {
+            crate::device::DeviceId::Rm502q => "RM502QAEAAR11A04M4G (MOCK)",
+            _ => "RM520NGLAAR01A01M4G (MOCK)",
+        };
         (
-            "RM520NGLAAR01A01M4G (MOCK)".to_string(),
+            fw.to_string(),
             "SIM 1 (MOCK)".to_string(),
             "中国电信 (MOCK)".to_string(),
             "ctnet (MOCK)".to_string(),
@@ -207,5 +218,17 @@ impl HardwareBackend for MockBackend {
 
     fn device_name(&self) -> &str {
         "Mock Backend (Testing)"
+    }
+
+    fn device_profile(&self) -> &'static crate::device::DeviceProfile {
+        match std::env::var("MOCK_DEVICE")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "rm502q" | "rm502q-ae" | "rm502qae" => &crate::device::PROFILE_RM502Q,
+            "generic" => &crate::device::PROFILE_GENERIC,
+            _ => &crate::device::PROFILE_RM520N,
+        }
     }
 }

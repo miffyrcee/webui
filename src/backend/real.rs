@@ -13,11 +13,12 @@ use crate::at::{
     },
 };
 use crate::backend::process::{
-    fetch_network_provider, query_device_bands, send_at_command_inner,
-    send_at_command_inner_with_timeout, send_at_get_line, send_sms_command_inner,
+    extract_first_data_line, fetch_network_provider, parse_qcfg_usbnet, query_device_bands,
+    send_at_command_inner, send_at_command_inner_with_timeout, send_at_get_line,
+    send_sms_command_inner,
 };
 use crate::backend::{DeviceInfoData, HardwareBackend};
-use crate::device::{self, DeviceProfile};
+use crate::device::{self, DeviceId, DeviceProfile};
 use crate::logger::push_log;
 
 pub struct RealBackend {
@@ -33,16 +34,42 @@ impl RealBackend {
         };
         // 必须使用 std::path 再次检查，因为 main() 中构造前可能路径已不存在
         if std::path::Path::new(&backend.serial_path).exists() {
-            if let Some(cgmm) = send_at_get_line(&backend.serial_path, "AT+CGMM").await {
-                let detected = device::lookup_profile(&cgmm);
+            // 直接用完整 AT+CGMM 响应匹配，避免串口残留启动 URC（RDY / +QIND）抢占首行导致误降级
+            if let Ok(raw_cgmm) = send_at_command_inner(&backend.serial_path, "AT+CGMM").await {
+                let detected = device::lookup_profile(&raw_cgmm);
+                let label = extract_first_data_line(&raw_cgmm)
+                    .unwrap_or_else(|| raw_cgmm.trim().to_string());
+                if detected.id != DeviceId::Generic {
+                    push_log(
+                        "INFO",
+                        "Device",
+                        &format!("检测到模组: {} → Profile: {}", label, detected.name),
+                    );
+                    backend.profile = detected;
+                    return backend;
+                }
+                push_log(
+                    "WARN",
+                    "Device",
+                    &format!("AT+CGMM ({}) 未命中已知模组，尝试通过 AT+CGMR 回退识别...", label),
+                );
+            } else {
+                push_log("WARN", "Device", "AT+CGMM 无响应，尝试通过 AT+CGMR 回退识别...");
+            }
+
+            // 回退到 AT+CGMR（如 RM502QAEAAR11A04M4G 同样含模组型号前缀）
+            if let Ok(raw_cgmr) = send_at_command_inner(&backend.serial_path, "AT+CGMR").await {
+                let detected = device::lookup_profile(&raw_cgmr);
+                let label = extract_first_data_line(&raw_cgmr)
+                    .unwrap_or_else(|| raw_cgmr.trim().to_string());
                 push_log(
                     "INFO",
                     "Device",
-                    &format!("检测到模组: {} → Profile: {}", cgmm.trim(), detected.name,),
+                    &format!("AT+CGMR 识别: {} → Profile: {}", label, detected.name),
                 );
                 backend.profile = detected;
             } else {
-                push_log("WARN", "Device", "AT+CGMM 无响应，使用通用 Quectel Profile");
+                push_log("WARN", "Device", "AT+CGMR 无响应，使用通用 Quectel Profile");
             }
         } else {
             push_log("WARN", "Device", "串口设备不存在，使用通用 Quectel Profile");
@@ -342,22 +369,82 @@ impl HardwareBackend for RealBackend {
     }
 
     async fn set_band_lock(&self, is_nr5g: bool, bands: &str) -> Result<String, String> {
-        let cmd = if is_nr5g {
-            let b = if bands.is_empty() || bands == "all" {
-                self.profile.default_nr_bands
+        let sanitized = sanitize_at_param(bands);
+        let is_reset_all = sanitized.is_empty() || sanitized.eq_ignore_ascii_case("all");
+
+        if is_nr5g {
+            let b = if is_reset_all {
+                self.profile.default_nr_bands.to_string()
             } else {
-                bands
+                sanitized
             };
-            format!("AT+QNWPREFCFG=\"nr5g_band\",{}", b)
+            // 5G NR 频段在移远模组（RM502Q-AE / RM520N）上分为 SA (`nr5g_band`) 与 NSA (`nsa_nr5g_band`)，
+            // 仅下发 nr5g_band 会导致 5G NSA 锁频与恢复全频段失效。
+            let sa_cmd = format!("AT+QNWPREFCFG=\"nr5g_band\",{}", b);
+            let nsa_cmd = format!("AT+QNWPREFCFG=\"nsa_nr5g_band\",{}", b);
+
+            let mut sa_res = send_at_command_inner(&self.serial_path, &sa_cmd).await;
+            let mut nsa_res = send_at_command_inner(&self.serial_path, &nsa_cmd).await;
+
+            // 部分早期 RM502Q-AE 固件 NV 未开放 n25，恢复全频段若报错则自动剔除 n25 回退重试
+            if is_reset_all && (sa_res.is_err() || nsa_res.is_err()) {
+                if let Some(fallback_b) = strip_band_from_list(&b, "25") {
+                    if sa_res.is_err() {
+                        push_log("WARN", "Band", "nr5g_band 恢复失败，剔除 n25 后重试");
+                        sa_res = send_at_command_inner(
+                            &self.serial_path,
+                            &format!("AT+QNWPREFCFG=\"nr5g_band\",{}", fallback_b),
+                        )
+                        .await;
+                    }
+                    if nsa_res.is_err() {
+                        push_log("WARN", "Band", "nsa_nr5g_band 恢复失败，剔除 n25 后重试");
+                        nsa_res = send_at_command_inner(
+                            &self.serial_path,
+                            &format!("AT+QNWPREFCFG=\"nsa_nr5g_band\",{}", fallback_b),
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            match (sa_res, nsa_res) {
+                (Ok(r), Ok(_)) => Ok(r),
+                (Ok(_), Err(e)) => {
+                    push_log("WARN", "Band", &format!("nr5g_band 成功，nsa_nr5g_band 未生效: {}", e));
+                    Ok("SA 频段已应用（NSA 频段未全部支持）".to_string())
+                }
+                (Err(e), Ok(_)) => {
+                    push_log("WARN", "Band", &format!("nsa_nr5g_band 成功，nr5g_band 未生效: {}", e));
+                    Ok("NSA 频段已应用（SA 频段未全部支持）".to_string())
+                }
+                (Err(e1), Err(e2)) => Err(format!("5G 频段设置失败: SA({}) / NSA({})", e1, e2)),
+            }
         } else {
-            let b = if bands.is_empty() || bands == "all" {
-                self.profile.default_lte_bands
+            let b = if is_reset_all {
+                self.profile.default_lte_bands.to_string()
             } else {
-                bands
+                sanitized
             };
-            format!("AT+QNWPREFCFG=\"lte_band\",{}", b)
-        };
-        send_at_command_inner(&self.serial_path, &cmd).await
+            let cmd = format!("AT+QNWPREFCFG=\"lte_band\",{}", b);
+            match send_at_command_inner(&self.serial_path, &cmd).await {
+                Ok(r) => Ok(r),
+                Err(err) => {
+                    // 部分 RM502Q-AE 固件/MBN 未开放 LAA B46，恢复全频段若报错则自动剔除 B46 重试
+                    if is_reset_all {
+                        if let Some(fallback_b) = strip_band_from_list(&b, "46") {
+                            push_log("WARN", "Band", "lte_band 恢复失败，剔除 B46 (LAA) 后重试");
+                            return send_at_command_inner(
+                                &self.serial_path,
+                                &format!("AT+QNWPREFCFG=\"lte_band\",{}", fallback_b),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err)
+                }
+            }
+        }
     }
 
     async fn set_cell_lock(
@@ -368,31 +455,22 @@ impl HardwareBackend for RealBackend {
         band: Option<u32>,
         enable: bool,
     ) -> Result<String, String> {
-        if !enable {
-            if tech.eq_ignore_ascii_case("5g") {
-                send_at_command_inner(&self.serial_path, "AT+QNWLOCK=\"common/5g\",0").await
-            } else {
-                send_at_command_inner(&self.serial_path, "AT+QNWLOCK=\"common/lte\",0").await
+        let (primary_cmd, fallback_cmd) =
+            build_cell_lock_commands(self.profile, tech, pci, earfcn, band, enable)?;
+        match send_at_command_inner(&self.serial_path, &primary_cmd).await {
+            Ok(resp) => Ok(resp),
+            Err(first_err) => {
+                if let Some(fb) = fallback_cmd {
+                    push_log(
+                        "WARN",
+                        "CellLock",
+                        &format!("{} 执行失败 ({})，尝试兼容指令 {}", primary_cmd, first_err, fb),
+                    );
+                    send_at_command_inner(&self.serial_path, &fb).await
+                } else {
+                    Err(first_err)
+                }
             }
-        } else if tech.eq_ignore_ascii_case("5g") {
-            let b = band.ok_or_else(|| "5G 锁小区必须提供 Band".to_string())?;
-            // 低频段 FDD (<=28) 常用 15kHz，高频段 TDD 常用 30kHz
-            let scs = if b <= self.profile.nr_cell_lock_scs_threshold {
-                15
-            } else {
-                30
-            };
-            send_at_command_inner(
-                &self.serial_path,
-                &format!("AT+QNWLOCK=\"common/5g\",{},{},{},{}", pci, earfcn, scs, b),
-            )
-            .await
-        } else {
-            send_at_command_inner(
-                &self.serial_path,
-                &format!("AT+QNWLOCK=\"common/lte\",1,{},{}", earfcn, pci),
-            )
-            .await
         }
     }
 
@@ -483,7 +561,7 @@ impl HardwareBackend for RealBackend {
             .await
             .unwrap_or_else(|| "NA".to_string());
 
-        push_log("INFO", "System", "[2/5] 获取 SIM 槽位 (AT+QUIMSLOT?)...");
+        push_log("INFO", "System", "[2/4] 获取 SIM 槽位 (AT+QUIMSLOT?)...");
         let mut active_sim = String::new();
         if let Ok(resp) = send_at_command_inner(&self.serial_path, "AT+QUIMSLOT?").await {
             if let Some(slot_name) = resp.lines().find_map(|l| match parse_single_line(l) {
@@ -494,13 +572,18 @@ impl HardwareBackend for RealBackend {
             }
         }
         if active_sim.is_empty() {
-            active_sim = "NA".to_string();
+            // 单卡槽模组（如 RM502Q-AE）部分固件不响应 AT+QUIMSLOT?，默认归位到 SIM 1
+            active_sim = if self.profile.dual_sim {
+                "NA".to_string()
+            } else {
+                "SIM 1".to_string()
+            };
         }
 
-        push_log("INFO", "System", "[3/5] 获取运营商...");
+        push_log("INFO", "System", "[3/4] 获取运营商...");
         let network_provider = fetch_network_provider(&self.serial_path).await;
 
-        push_log("INFO", "System", "[4/5] 获取 APN (AT+CGDCONT?)...");
+        push_log("INFO", "System", "[4/4] 获取 APN (AT+CGDCONT?)...");
         let mut apn = String::new();
         if let Ok(resp) = send_at_command_inner(&self.serial_path, "AT+CGDCONT?").await {
             let cgdcont_entries: Vec<_> = resp
@@ -541,10 +624,12 @@ impl HardwareBackend for RealBackend {
         self.profile.name
     }
 
+    fn device_profile(&self) -> &'static DeviceProfile {
+        self.profile
+    }
+
     async fn set_usb_net_mode(&self, mode: u8) -> Result<String, String> {
-        if !matches!(mode, 0 | 1 | 2 | 3 | 4 | 5) {
-            return Err("不支持的 USB 网络模式，有效值为 0(RMNET), 1(ECM), 2(MBIM), 3(RNDIS), 4(NCM/SDX55), 5(NCM/SDX62)".to_string());
-        }
+        validate_usb_net_mode(self.profile, mode)?;
         let cmd = format!("AT+QCFG=\"usbnet\",{}", mode);
         send_at_command_inner(&self.serial_path, &cmd).await
     }
@@ -552,21 +637,12 @@ impl HardwareBackend for RealBackend {
     async fn get_usb_config(&self) -> Result<serde_json::Value, String> {
         let usbnet_resp = send_at_command_inner(&self.serial_path, "AT+QCFG=\"usbnet\"").await;
 
-        // 解析 usbnet（指令失败时 usbnet_supported = false）
+        // 解析 usbnet（兼容有无冒号后空格；指令失败时 usbnet_supported = false）
         let (usbnet_mode, usbnet_supported) = match &usbnet_resp {
-            Ok(resp) => {
-                let mode = resp
-                    .lines()
-                    .find_map(|l| {
-                        if l.contains("+QCFG: \"usbnet\",") {
-                            l.split(',').nth(1)?.trim().parse::<u8>().ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or(0);
-                (mode, true)
-            }
+            Ok(resp) => match parse_qcfg_usbnet(resp) {
+                Some(mode) => (mode, true),
+                None => (0, true),
+            },
             Err(_) => (0, false),
         };
 
@@ -587,14 +663,13 @@ impl HardwareBackend for RealBackend {
         Ok(serde_json::json!({
             "usbnet_mode": usbnet_mode,
             "usbnet_name": mode_name,
-            "usbnet_supported": usbnet_supported
+            "usbnet_supported": usbnet_supported,
+            "supported_modes": self.profile.supported_usb_modes
         }))
     }
 
     async fn set_sim_slot(&self, slot: u32) -> Result<String, String> {
-        if !matches!(slot, 1 | 2) {
-            return Err(format!("无效的 SIM 卡槽，仅支持 1/2: {}", slot));
-        }
+        validate_sim_slot(self.profile, slot)?;
         send_at_command_inner(&self.serial_path, &format!("AT+QUIMSLOT={}", slot)).await
     }
 
@@ -626,5 +701,156 @@ impl HardwareBackend for RealBackend {
             &format!("AT+QMBNCFG=\"Select\",\"{}\"", name),
         )
         .await
+    }
+}
+
+/// 构造小区锁定（或解锁）的主指令及 4G 兼容回退指令。
+/// RM502Q-AE / RM520N 4G 锁小区均优先使用 `common/4g`，若旧/特制固件拒绝再回退 `common/lte`。
+pub fn build_cell_lock_commands(
+    profile: &DeviceProfile,
+    tech: &str,
+    pci: u32,
+    earfcn: u32,
+    band: Option<u32>,
+    enable: bool,
+) -> Result<(String, Option<String>), String> {
+    let lte_primary = profile.lte_cell_lock_mode;
+    let lte_fallback = if lte_primary == "common/4g" {
+        "common/lte"
+    } else {
+        "common/4g"
+    };
+
+    if !enable {
+        if tech.eq_ignore_ascii_case("5g") {
+            Ok(("AT+QNWLOCK=\"common/5g\",0".to_string(), None))
+        } else {
+            Ok((
+                format!("AT+QNWLOCK=\"{}\",0", lte_primary),
+                Some(format!("AT+QNWLOCK=\"{}\",0", lte_fallback)),
+            ))
+        }
+    } else if tech.eq_ignore_ascii_case("5g") {
+        let b = band.ok_or_else(|| "5G 锁小区必须提供 Band".to_string())?;
+        let scs = profile.nr_cell_lock_scs(b);
+        Ok((
+            format!("AT+QNWLOCK=\"common/5g\",{},{},{},{}", pci, earfcn, scs, b),
+            None,
+        ))
+    } else {
+        Ok((
+            format!("AT+QNWLOCK=\"{}\",1,{},{}", lte_primary, earfcn, pci),
+            Some(format!(
+                "AT+QNWLOCK=\"{}\",1,{},{}",
+                lte_fallback, earfcn, pci
+            )),
+        ))
+    }
+}
+
+/// 从冒号分隔的频段列表中剔除指定频段（用于恢复全频段时的固件兼容回退）。
+fn strip_band_from_list(bands: &str, target: &str) -> Option<String> {
+    let parts: Vec<&str> = bands.split(':').filter(|&b| b != target).collect();
+    if parts.is_empty() || parts.len() == bands.split(':').count() {
+        None
+    } else {
+        Some(parts.join(":"))
+    }
+}
+
+/// 校验 USB 网络模式是否受当前模组支持
+pub fn validate_usb_net_mode(profile: &DeviceProfile, mode: u8) -> Result<(), String> {
+    if !profile.supported_usb_modes.contains(&mode) {
+        let supported: Vec<String> = profile
+            .supported_usb_modes
+            .iter()
+            .map(|m| m.to_string())
+            .collect();
+        return Err(format!(
+            "当前模组 ({}) 不支持 USB 模式 {}，支持值: [{}]",
+            profile.name,
+            mode,
+            supported.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// 校验 SIM 卡槽切换是否受当前模组支持
+pub fn validate_sim_slot(profile: &DeviceProfile, slot: u32) -> Result<(), String> {
+    if !matches!(slot, 1 | 2) {
+        return Err(format!("无效的 SIM 卡槽，仅支持 1/2: {}", slot));
+    }
+    if !profile.dual_sim && slot != 1 {
+        return Err(format!(
+            "当前模组 ({}) 仅支持单 SIM 卡槽 (SIM 1)",
+            profile.name
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::{PROFILE_RM502Q, PROFILE_RM520N};
+
+    #[test]
+    fn cell_lock_rm502q_4g_uses_common_4g_with_lte_fallback() {
+        let (primary, fallback) =
+            build_cell_lock_commands(&PROFILE_RM502Q, "lte", 251, 1474, None, true).unwrap();
+        assert_eq!(primary, "AT+QNWLOCK=\"common/4g\",1,1474,251");
+        assert_eq!(
+            fallback.as_deref(),
+            Some("AT+QNWLOCK=\"common/lte\",1,1474,251")
+        );
+
+        let (unlock_p, unlock_fb) =
+            build_cell_lock_commands(&PROFILE_RM502Q, "lte", 0, 0, None, false).unwrap();
+        assert_eq!(unlock_p, "AT+QNWLOCK=\"common/4g\",0");
+        assert_eq!(unlock_fb.as_deref(), Some("AT+QNWLOCK=\"common/lte\",0"));
+    }
+
+    #[test]
+    fn cell_lock_rm502q_5g_scs_for_fdd_and_tdd() {
+        let (cmd_n71, _) =
+            build_cell_lock_commands(&PROFILE_RM502Q, "5g", 100, 125000, Some(71), true).unwrap();
+        assert_eq!(cmd_n71, "AT+QNWLOCK=\"common/5g\",100,125000,15,71");
+
+        let (cmd_n78, _) =
+            build_cell_lock_commands(&PROFILE_RM502Q, "5g", 200, 627264, Some(78), true).unwrap();
+        assert_eq!(cmd_n78, "AT+QNWLOCK=\"common/5g\",200,627264,30,78");
+    }
+
+    #[test]
+    fn usb_net_mode_validation_rejects_sdx62_ncm_on_rm502q() {
+        assert!(validate_usb_net_mode(&PROFILE_RM502Q, 0).is_ok());
+        assert!(validate_usb_net_mode(&PROFILE_RM502Q, 1).is_ok());
+        assert!(validate_usb_net_mode(&PROFILE_RM502Q, 2).is_ok());
+        assert!(validate_usb_net_mode(&PROFILE_RM502Q, 3).is_ok());
+        // RM502Q-AE 不支持 SDX62 的 mode 5 (NCM)
+        assert!(validate_usb_net_mode(&PROFILE_RM502Q, 5).is_err());
+        // RM520N 支持 mode 5
+        assert!(validate_usb_net_mode(&PROFILE_RM520N, 5).is_ok());
+    }
+
+    #[test]
+    fn sim_slot_validation_enforces_single_sim_on_rm502q() {
+        assert!(validate_sim_slot(&PROFILE_RM502Q, 1).is_ok());
+        assert!(validate_sim_slot(&PROFILE_RM502Q, 2).is_err());
+        assert!(validate_sim_slot(&PROFILE_RM520N, 2).is_ok());
+    }
+
+    #[test]
+    fn strip_band_from_list_removes_optional_band() {
+        assert_eq!(
+            strip_band_from_list("1:25:28:41", "25").as_deref(),
+            Some("1:28:41")
+        );
+        assert_eq!(
+            strip_band_from_list("43:46:48", "46").as_deref(),
+            Some("43:48")
+        );
+        assert_eq!(strip_band_from_list("1:3:5", "46"), None);
     }
 }

@@ -8,6 +8,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::actor::action::AtRequest;
 use crate::actor::telemetry::GlobalTelemetry;
 use crate::config::AppConfig;
+use crate::device::DeviceProfile;
 
 /// 安全递减活跃视图计数器（防止下溢翻转为 usize::MAX）
 pub fn safe_dec_active_views(atomic: &AtomicUsize) {
@@ -53,6 +54,8 @@ pub struct AppState {
     pub active_views: AtomicUsize,
     /// 全局遥测 watch 接收端 — 读取为 0 锁
     pub telemetry_rx: watch::Receiver<Arc<GlobalTelemetry>>,
+    /// 启动时检测到的模组 Profile（供前端动态渲染频段、USB 模式与硬件能力）
+    pub device_profile: &'static DeviceProfile,
     /// JWT 签名密钥
     pub jwt_secret: String,
     /// 管理员密码的 SHA256 哈希（用于质询-响应协议）
@@ -70,6 +73,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         config: &AppConfig,
+        device_profile: &'static DeviceProfile,
     ) -> (
         Arc<Self>,
         mpsc::Receiver<AtRequest>,
@@ -84,6 +88,7 @@ impl AppState {
             command_tx,
             active_views: AtomicUsize::new(0),
             telemetry_rx,
+            device_profile,
             jwt_secret: config.jwt_secret.clone(),
             admin_pass_sha: config.admin_pass_sha.clone(),
             admin_username: config.admin_username.clone(),

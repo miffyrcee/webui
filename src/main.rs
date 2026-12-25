@@ -21,9 +21,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(log_worker_task(log_rx));
 
     let config = AppConfig::from_env();
-    let (app_state, command_rx, telemetry_tx) = AppState::new(&config);
 
-    // 根据串口设备是否存在选择后端
+    // 根据串口设备是否存在选择后端（需在 AppState 前完成模组检测，便于向前端下发能力 Profile）
     let backend: Arc<dyn HardwareBackend> = if std::path::Path::new(&config.serial_path).exists() {
         Arc::new(RealBackend::new(config.serial_path.clone()).await)
     } else {
@@ -32,6 +31,8 @@ async fn main() -> anyhow::Result<()> {
     };
     let device_name = backend.device_name().to_string();
     push_log("INFO", "System", &format!("检测到设备: {}", device_name));
+
+    let (app_state, command_rx, telemetry_tx) = AppState::new(&config, backend.device_profile());
 
     // 启动硬件后台轮询与指令消费任务（内含静态信息初始化）
     tokio::spawn({

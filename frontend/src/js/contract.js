@@ -274,3 +274,54 @@ export function extractSlashPercent(str) {
   if (parts.length < 2) return 0;
   return Math.min(parseFloat(parts[1].replace('%', '').trim()) || 0, 100);
 }
+
+// ---------------------------------------------------------------------------
+// 模组能力 Profile 归一化（支持 RM520N / RM502Q-AE / Generic 动态适配）
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_NR5G_BANDS = ['1', '3', '5', '7', '8', '20', '28', '38', '41', '71', '77', '78', '79'];
+export const DEFAULT_LTE_BANDS = ['1', '3', '5', '7', '8', '20', '28', '34', '38', '39', '40', '41'];
+
+export const ALL_USB_MODES = [
+  { value: 0, name: 'RMNET', desc: 'Qualcomm QMI' },
+  { value: 1, name: 'ECM', desc: 'Linux/Mac 免驱' },
+  { value: 2, name: 'MBIM', desc: 'Win10/11 原生' },
+  { value: 3, name: 'RNDIS', desc: 'Windows 免驱' },
+  { value: 4, name: 'NCM', desc: '高速网卡 (SDX55)' },
+  { value: 5, name: 'NCM', desc: '高速网卡 (SDX62)' },
+];
+
+/** 将后端 static_info.device_profile 归一化为完整的前端能力对象 */
+export function normalizeDeviceProfile(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const nrBands = Array.isArray(src.nr_bands) && src.nr_bands.length > 0
+    ? src.nr_bands.map(String)
+    : [...DEFAULT_NR5G_BANDS];
+  const lteBands = Array.isArray(src.lte_bands) && src.lte_bands.length > 0
+    ? src.lte_bands.map(String)
+    : [...DEFAULT_LTE_BANDS];
+  const supportedUsbModes = Array.isArray(src.supported_usb_modes) && src.supported_usb_modes.length > 0
+    ? src.supported_usb_modes.map((m) => Number(m)).filter((m) => !Number.isNaN(m))
+    : [0, 1, 2, 3, 5];
+
+  return {
+    id: typeof src.id === 'string' && src.id ? src.id : 'generic',
+    name: typeof src.name === 'string' && src.name ? src.name : 'Quectel 5G Modem',
+    badge: typeof src.badge === 'string' && src.badge ? src.badge : '5G MODEM',
+    nr_bands: nrBands,
+    lte_bands: lteBands,
+    has_eth_driver: typeof src.has_eth_driver === 'boolean' ? src.has_eth_driver : true,
+    dual_sim: typeof src.dual_sim === 'boolean' ? src.dual_sim : true,
+    supported_usb_modes: supportedUsbModes,
+  };
+}
+
+/** 按当前模组支持的 usbnet 数值列表过滤展示按钮 */
+export function filterUsbModes(supportedModes) {
+  const allowed = new Set(
+    Array.isArray(supportedModes) && supportedModes.length > 0
+      ? supportedModes.map(Number)
+      : [0, 1, 2, 3, 5],
+  );
+  return ALL_USB_MODES.filter((m) => allowed.has(m.value));
+}

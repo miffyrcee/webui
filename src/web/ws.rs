@@ -188,6 +188,7 @@ pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                                         "active_sim": guard.active_sim.clone(),
                                         "network_provider": guard.network_provider.clone(),
                                         "apn": guard.apn.clone(),
+                                        "device_profile": state_inner.device_profile.to_client_json(),
                                     }
                                 })
                             };

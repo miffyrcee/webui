@@ -14,6 +14,8 @@ import {
   parseCmgl,
   extractPercent,
   extractSlashPercent,
+  normalizeDeviceProfile,
+  filterUsbModes,
   DIAG,
   SCAN_TIMEOUT_MS,
 } from '../src/js/contract.js';
@@ -162,4 +164,36 @@ test('百分比提取', () => {
   assert.equal(extractSlashPercent('-85 dBm / 76%'), 76);
   assert.equal(extractSlashPercent('12 / 130%'), 100);
   assert.equal(extractSlashPercent('-- / --%'), 0);
+});
+
+test('normalizeDeviceProfile 与 filterUsbModes 适配 RM502Q-AE 能力', () => {
+  const p = normalizeDeviceProfile({
+    id: 'rm502q',
+    name: 'RM502Q-AE',
+    badge: 'RM502Q-AE',
+    nr_bands: ['1', '41', '78'],
+    lte_bands: ['1', '3', '46'],
+    has_eth_driver: false,
+    dual_sim: false,
+    supported_usb_modes: [0, 1, 2, 3],
+  });
+  assert.equal(p.badge, 'RM502Q-AE');
+  assert.equal(p.has_eth_driver, false);
+  assert.equal(p.dual_sim, false);
+  assert.deepEqual(p.lte_bands, ['1', '3', '46']);
+
+  const modes = filterUsbModes(p.supported_usb_modes);
+  assert.deepEqual(
+    modes.map((m) => m.value),
+    [0, 1, 2, 3],
+  );
+  // RM502Q-AE 不应显示 SDX62 专用 NCM (mode 5)
+  assert.equal(modes.some((m) => m.value === 5), false);
+});
+
+test('normalizeDeviceProfile 缺省值兜底', () => {
+  const fallback = normalizeDeviceProfile(null);
+  assert.equal(fallback.badge, '5G MODEM');
+  assert.ok(fallback.nr_bands.includes('78'));
+  assert.ok(fallback.lte_bands.includes('3'));
 });

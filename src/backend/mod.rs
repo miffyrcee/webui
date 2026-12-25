@@ -68,4 +68,5 @@ pub trait HardwareBackend: Send + Sync {
     async fn poll_telemetry(&self) -> TelemetryData;
     async fn read_static_info(&self) -> (String, String, String, String);
     fn device_name(&self) -> &str;
+    fn device_profile(&self) -> &'static crate::device::DeviceProfile;
 }

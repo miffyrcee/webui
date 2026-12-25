@@ -84,9 +84,17 @@ fn decode_nr_bandwidth(code: i32) -> f64 {
     }
 }
 
-/// 将移远 LTE 频宽代码（Resource Blocks）转换为实际 MHz 数
+/// 将移远 LTE 频宽代码转换为实际 MHz 数：
+/// - `+QENG` 返回索引编码 `0..=5`（0=1.4, 1=3, 2=5, 3=10, 4=15, 5=20 MHz）
+/// - `+QCAINFO` 返回 Resource Blocks 数量（6/15/25/50/75/100）
 fn decode_lte_bandwidth(code: i32) -> f64 {
     match code {
+        0 => 1.4,
+        1 => 3.0,
+        2 => 5.0,
+        3 => 10.0,
+        4 => 15.0,
+        5 => 20.0,
         6 => 1.4,
         15 => 3.0,
         25 => 5.0,
@@ -164,38 +172,52 @@ pub fn parse_single_line(line: &str) -> Option<ParsedLine> {
 
         if tag == "servingcell" {
             let mut cell = QengServingCell::default();
-            // RAT 决定字段布局：LTE 无 TAC 且带宽分 UL/DL 两段
-            let is_nr = get(2).contains("NR5G");
+            // RAT 决定字段布局：LTE 无前置 TAC 且带宽分 UL/DL 两段，WCDMA 无 duplex_mode
+            let rat = get(2);
+            let is_nr = rat.contains("NR5G");
 
             cell.connection_status = get(1);
-            cell.rat = get(2);
-            cell.opmode = get(3);
-            cell.mcc = get(4);
-            cell.mnc = get(5);
-            cell.cell_id = get(6);
-            cell.pci = get(7);
+            cell.rat = rat.clone();
 
-            if is_nr {
-                // NR5G: pci,tac,arfcn,band,bw,rsrp,rsrq,sinr,srxlev,rssi
-                cell.tac = get(8);
-                cell.earfcn = get(9);
-                cell.band = get(10);
-                cell.bandwidth = get(11);
-                cell.rsrp = get(12);
-                cell.rsrq = get(13);
-                cell.sinr = get(14);
-                cell.srxlev = get(15);
-                cell.rssi = get(16);
+            if rat == "WCDMA" {
+                // WCDMA: state,"WCDMA",mcc,mnc,lac,cellid,uarfcn,psc,rac,rscp,ecio,...
+                cell.mcc = get(3);
+                cell.mnc = get(4);
+                cell.tac = get(5);
+                cell.cell_id = get(6);
+                cell.earfcn = get(7);
+                cell.pci = get(8);
+                cell.rsrp = get(10);
+                cell.rsrq = get(11);
             } else {
-                // LTE: pci,earfcn,band,ul_bw,dl_bw,tac,rsrp,rsrq,rssi,sinr（带宽取 DL 段）
-                cell.earfcn = get(8);
-                cell.band = get(9);
-                cell.bandwidth = get(11);
-                cell.tac = get(12);
-                cell.rsrp = get(13);
-                cell.rsrq = get(14);
-                cell.rssi = get(15);
-                cell.sinr = get(16);
+                cell.opmode = get(3);
+                cell.mcc = get(4);
+                cell.mnc = get(5);
+                cell.cell_id = get(6);
+                cell.pci = get(7);
+
+                if is_nr {
+                    // NR5G: pci,tac,arfcn,band,bw,rsrp,rsrq,sinr,srxlev,rssi
+                    cell.tac = get(8);
+                    cell.earfcn = get(9);
+                    cell.band = get(10);
+                    cell.bandwidth = get(11);
+                    cell.rsrp = get(12);
+                    cell.rsrq = get(13);
+                    cell.sinr = get(14);
+                    cell.srxlev = get(15);
+                    cell.rssi = get(16);
+                } else {
+                    // LTE: pci,earfcn,band,ul_bw,dl_bw,tac,rsrp,rsrq,rssi,sinr（带宽取 DL 段）
+                    cell.earfcn = get(8);
+                    cell.band = get(9);
+                    cell.bandwidth = get(11);
+                    cell.tac = get(12);
+                    cell.rsrp = get(13);
+                    cell.rsrq = get(14);
+                    cell.rssi = get(15);
+                    cell.sinr = get(16);
+                }
             }
             return Some(ParsedLine::QengServingCell(cell));
         }
@@ -253,20 +275,41 @@ pub fn parse_single_line(line: &str) -> Option<ParsedLine> {
                 srxlev: get(9),
             }));
         }
+        if tag == "neighbourcell intra" || tag == "neighbourcell inter" {
+            // 移远 RM502Q-AE / RM520N 实测邻区格式：
+            // +QENG: "neighbourcell intra","LTE",<EARFCN>,<PCI>,<RSRQ>,<RSRP>,<RSSI>,<SINR>,<srxlev>,...
+            return Some(ParsedLine::QengNeighbourCell(QengNeighbourCell {
+                rat: get(1),
+                mcc: String::new(),
+                mnc: String::new(),
+                earfcn: get(2),
+                pci: get(3),
+                rsrq: get(4),
+                rsrp: get(5),
+                sinr: get(7),
+                srxlev: get(8),
+            }));
+        }
     }
     if let Some(values) = fields_after_prefix(trimmed, "+QCAINFO:") {
         let mut entry = QcainfoEntry::default();
-        entry.component = values.first().cloned().unwrap_or_default();
+        // RM500Q/RM502Q 部分固件返回小写 "pcc" / "scc"，统一归一化为大写
+        entry.component = values
+            .first()
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_default();
         entry.earfcn = values.get(1).cloned().unwrap_or_default();
         entry.bandwidth = values.get(2).cloned().unwrap_or_default();
         entry.band = values.get(3).cloned().unwrap_or_default();
-        if entry.component == "SCC" {
+        if entry.component == "SCC" || values.len() >= 6 {
+            // SCC 与 LTE 完整 PCC（10 字段）在 index 4 处为 state，真正 PCI 位于 index 5
             entry.scc_idx = values.get(4).cloned();
             entry.pci = values.get(5).cloned().unwrap_or_default();
             entry.rsrp = values.get(6).cloned();
             entry.rsrq = values.get(7).cloned();
-            entry.sinr = values.get(8).cloned();
+            entry.sinr = values.get(9).or_else(|| values.get(8)).cloned();
         } else {
+            // NR5G PCC 精简 5 字段格式: "PCC",<freq>,<bw>,<band>,<pci>
             entry.pci = values.get(4).cloned().unwrap_or_default();
         }
         return Some(ParsedLine::Qcainfo(entry));
@@ -358,6 +401,11 @@ fn set_carrier_telemetry(
     }
 }
 
+/// 判断 NR5G-NSA 行是否为未激活占位哨兵值（RM500Q/RM502Q 在空闲 EN-DC 下常输出 pci=65535, rsrp=-32768）
+fn is_inactive_nsa_sentinel(cell: &QengServingCell) -> bool {
+    cell.rat == "NR5G-NSA" && (cell.pci == "65535" || cell.rsrp == "-32768")
+}
+
 /// Parse +QENG "servingcell" response string and populate TelemetryData
 pub fn parse_qeng(qeng_res: &str, telemetry: &mut crate::actor::telemetry::TelemetryData) {
     if qeng_res.is_empty() {
@@ -367,13 +415,17 @@ pub fn parse_qeng(qeng_res: &str, telemetry: &mut crate::actor::telemetry::Telem
 
     // Collect all servingcell lines (carrier aggregation can have multiple)。
     // 无 RAT 的行（如 NSA 的 `+QENG: "servingcell","NOCONN"` 状态行）不含任何小区
-    // 数据，必须剔除，否则会被当成主小区把其余字段全部覆盖成空值。
+    // 数据，必须剔除；同时过滤 RM502Q-AE 在未分配 NR 载波时吐出的 NR5G-NSA 哨兵行。
     let serving_cells: Vec<QengServingCell> = qeng_res
         .lines()
         .filter_map(|line| {
             let trimmed = line.trim();
             match parse_single_line(trimmed) {
-                Some(ParsedLine::QengServingCell(cell)) if !cell.rat.is_empty() => Some(cell),
+                Some(ParsedLine::QengServingCell(cell))
+                    if !cell.rat.is_empty() && !is_inactive_nsa_sentinel(&cell) =>
+                {
+                    Some(cell)
+                }
                 _ => None,
             }
         })
@@ -392,6 +444,8 @@ pub fn parse_qeng(qeng_res: &str, telemetry: &mut crate::actor::telemetry::Telem
     let has_nsa_carrier = serving_cells.iter().any(|c| c.rat == "NR5G-NSA");
     telemetry.network_mode = Some(if has_nsa_carrier && pcc.rat == "LTE" {
         "NR5G-NSA (LTE 锚点)".to_string()
+    } else if pcc.opmode.is_empty() {
+        pcc.rat.clone()
     } else {
         format!("{} {}", pcc.rat, pcc.opmode)
     });
@@ -446,21 +500,27 @@ pub fn parse_qeng(qeng_res: &str, telemetry: &mut crate::actor::telemetry::Telem
 
     for cell in &serving_cells {
         let is_nr = cell.rat.contains("NR5G");
-        let band = if is_nr {
-            format!("NR5G BAND {}", cell.band)
-        } else {
-            format!("LTE BAND {}", cell.band)
-        };
-        if !bands.contains(&band) {
-            bands.push(band);
+        if !cell.band.is_empty() && cell.band != "-" {
+            let band = if is_nr {
+                format!("NR5G BAND {}", cell.band)
+            } else {
+                format!("LTE BAND {}", cell.band)
+            };
+            if !bands.contains(&band) {
+                bands.push(band);
+            }
         }
         if let Ok(code) = cell.bandwidth.parse::<i32>() {
             let actual_bw = if is_nr { decode_nr_bandwidth(code) } else { decode_lte_bandwidth(code) };
             total_bw += actual_bw;
             bw_parts.push(actual_bw.to_string());
         }
-        earfcns.push(cell.earfcn.clone());
-        pcis.push(cell.pci.clone());
+        if !cell.earfcn.is_empty() && cell.earfcn != "-" {
+            earfcns.push(cell.earfcn.clone());
+        }
+        if !cell.pci.is_empty() && cell.pci != "-" {
+            pcis.push(cell.pci.clone());
+        }
     }
 
     // 带宽前缀由主载波（PCC）制式决定，不可写死为 NR
@@ -497,26 +557,35 @@ pub fn parse_qcainfo(qca_res: &str, telemetry: &mut crate::actor::telemetry::Tel
     let mut bw_parts: Vec<String> = Vec::new();
 
     for entry in entries.iter() {
+        let band_upper = entry.band.trim().to_ascii_uppercase();
+        let is_nr = band_upper.starts_with("NR5G");
         if let Ok(code) = entry.bandwidth.parse::<i32>() {
-            let is_nr = entry.band.starts_with("NR5G");
             let actual_bw = if is_nr { decode_nr_bandwidth(code) } else { decode_lte_bandwidth(code) };
             total_bw += actual_bw;
             bw_parts.push(actual_bw.to_string());
         }
-        earfcns.push(entry.earfcn.clone());
-        pcis.push(entry.pci.clone());
+        if !entry.earfcn.is_empty() && entry.earfcn != "-" {
+            earfcns.push(entry.earfcn.clone());
+        }
+        if !entry.pci.is_empty() && entry.pci != "-" {
+            pcis.push(entry.pci.clone());
+        }
 
-        let band_label = if entry.band.starts_with("NR5G") || entry.band.starts_with("LTE") {
-            entry.band.clone()
-        } else {
-            format!("LTE BAND {}", entry.band)
-        };
-        if !bands.contains(&band_label) {
-            bands.push(band_label);
+        if !band_upper.is_empty() && band_upper != "-" {
+            let band_label = if band_upper.starts_with("NR5G") || band_upper.starts_with("LTE") {
+                band_upper
+            } else {
+                format!("LTE BAND {}", band_upper)
+            };
+            if !bands.contains(&band_label) {
+                bands.push(band_label);
+            }
         }
     }
 
-    let is_nr_agg = entries.iter().any(|e| e.band.starts_with("NR5G"));
+    let is_nr_agg = entries
+        .iter()
+        .any(|e| e.band.trim().to_ascii_uppercase().starts_with("NR5G"));
     set_carrier_telemetry(&bands, &bw_parts, total_bw, &earfcns, &pcis, is_nr_agg, telemetry);
 
     crate::logger::push_log("INFO", "QCAINFO", &format!(
@@ -535,12 +604,18 @@ pub fn parse_cgpaddr(gpad_res: &str, telemetry: &mut crate::actor::telemetry::Te
             let ipv4 = entry.ipv4;
             let ipv6 = entry.ipv6;
 
-            if !ipv4.is_empty()
-                && ipv4 != "0.0.0.0"
-                && is_valid_ipv4(&ipv4)
-                && telemetry.ipv4.is_none()
-            {
-                telemetry.ipv4 = Some(ipv4.to_string());
+            if !ipv4.is_empty() && ipv4 != "0.0.0.0" {
+                if is_valid_ipv4(&ipv4) {
+                    if telemetry.ipv4.is_none() {
+                        telemetry.ipv4 = Some(ipv4.to_string());
+                    }
+                } else if telemetry.ipv6.is_none() {
+                    // 纯 IPv6 PDP 上下文时，模组会把 IPv6（冒号格式或 16 段点分格式）放在第 1 个地址槽位
+                    let normalized = convert_dotted_ipv6_to_standard(&ipv4);
+                    if is_valid_ipv6(&normalized) {
+                        telemetry.ipv6 = Some(normalized);
+                    }
+                }
             }
             if !ipv6.is_empty() && ipv6 != "0.0.0.0" {
                 let normalized = convert_dotted_ipv6_to_standard(&ipv6);
@@ -554,14 +629,30 @@ pub fn parse_cgpaddr(gpad_res: &str, telemetry: &mut crate::actor::telemetry::Te
     // Don't set default "--" for Option<String>; keep as None
 }
 
-/// Parse AT+QTEMP response and extract module temperature from cpuss/mdmss sensors
+/// 判断 +QTEMP 传感器名是否属于模组核心 CPU / 基带传感器。
+/// - SDX62 (RM520N / RG520N): `cpuss-0-usr`, `mdmss-0-usr` 等
+/// - SDX55 (RM502Q-AE / RM500Q / RG500Q): `cpu0-a7-usr`, `mdm-core-usr`, `mdm-5g-usr`,
+///   `mdm-q6-usr`, `mdm-vpe-usr`, `sdx-case-therm-usr` 等
+fn is_core_temp_sensor(sensor: &str) -> bool {
+    let lower = sensor.to_ascii_lowercase();
+    lower.contains("cpuss")
+        || lower.contains("mdmss")
+        || lower.contains("cpu0")
+        || lower.contains("mdm-core")
+        || lower.contains("mdm-5g")
+        || lower.contains("mdm-q6")
+        || lower.contains("mdm-vpe")
+        || lower.contains("sdx-case-therm")
+}
+
+/// Parse AT+QTEMP response and extract module temperature from core CPU/modem sensors (SDX62 + SDX55)
 pub fn parse_qtemp_temperature(qtemp_res: &str) -> Option<String> {
     qtemp_res
         .lines()
         .find_map(|l| {
             match parse_single_line(l) {
                 Some(ParsedLine::Qtemp(qtemp)) => {
-                    if qtemp.sensor.contains("cpuss") || qtemp.sensor.contains("mdmss") {
+                    if is_core_temp_sensor(&qtemp.sensor) {
                         qtemp.temperature.map(|t| format!("{:.0} °C", t))
                     } else {
                         None
@@ -1292,6 +1383,114 @@ mod tests {
         parse_qcainfo(raw, &mut telemetry);
 
         assert_eq!(telemetry.bands, Some("LTE BAND 3".to_string()));
+    }
+
+    // ── RM502Q-AE (高通 SDX55) 实测响应兼容测试 ──
+
+    #[test]
+    fn test_parse_qtemp_rm502q_sdx55_sensors() {
+        // RM502Q-AE / RM500Q (SDX55) 传感器名不含 cpuss/mdmss，使用 cpu0-a7-usr / mdm-core-usr 等
+        let resp = "+QTEMP:\"qfe_wtr_pa0\",\"36\"\r\n\
+                    +QTEMP:\"aoss0-usr\",\"39\"\r\n\
+                    +QTEMP:\"cpu0-a7-usr\",\"43\"\r\n\
+                    +QTEMP:\"mdm-5g-usr\",\"44\"\r\n\
+                    +QTEMP:\"mdm-core-usr\",\"44\"\r\n\
+                    +QTEMP:\"sdx-case-therm-usr\",\"41\"\r\n";
+        assert_eq!(parse_qtemp_temperature(resp), Some("43 °C".to_string()));
+    }
+
+    #[test]
+    fn test_parse_qtemp_rm502q_mdm_core_only() {
+        let resp = "+QTEMP:\"qfe_wtr_pa0\",\"36\"\r\n+QTEMP:\"mdm-core-usr\",\"48\"\r\n";
+        assert_eq!(parse_qtemp_temperature(resp), Some("48 °C".to_string()));
+    }
+
+    #[test]
+    fn test_parse_qeng_rm502q_lte_index_bandwidth() {
+        // RM502Q-AE 实测 LTE servingcell：ul_bw=5, dl_bw=5（索引 5 表示 20 MHz，而非 5 MHz）
+        let raw = "+QENG: \"servingcell\",\"NOCONN\",\"LTE\",\"FDD\",510,10,207EE21,320,500,1,5,5,4DA,-105,-13,-72,12,0,-,22";
+        let mut telemetry = crate::actor::telemetry::TelemetryData::default();
+        parse_qeng(raw, &mut telemetry);
+
+        assert_eq!(telemetry.network_mode, Some("LTE FDD".to_string()));
+        assert_eq!(telemetry.bands, Some("LTE BAND 1".to_string()));
+        assert_eq!(telemetry.bandwidth, Some("20 MHz".to_string()));
+        assert_eq!(telemetry.pci, Some("320".to_string()));
+        assert_eq!(telemetry.tac, Some("4DA".to_string()));
+    }
+
+    #[test]
+    fn test_parse_qeng_rm502q_inactive_nsa_sentinel_ignored() {
+        // RM502Q-AE / RM500Q 在空闲 EN-DC 下常返回 pci=65535, rsrp=-32768 的 NR5G-NSA 占位行，
+        // 不应被误判为已激活 NSA 载波，也不应拼出 "NR5G BAND " 或 65535 PCI。
+        let raw = "+QENG: \"servingcell\",\"NOCONN\"\n\
+                   +QENG: \"LTE\",\"FDD\",240,02,5F1EA15,12,1650,3,3,3,DE10,-99,-12,-67,11,9\n\
+                   +QENG: \"NR5G-NSA\",240,02,65535,-32768,-32768,-32768";
+        let mut telemetry = crate::actor::telemetry::TelemetryData::default();
+        parse_qeng(raw, &mut telemetry);
+
+        assert_eq!(telemetry.network_mode, Some("LTE FDD".to_string()));
+        assert_eq!(telemetry.bands, Some("LTE BAND 3".to_string()));
+        assert_eq!(telemetry.bandwidth, Some("10 MHz".to_string()));
+        assert_eq!(telemetry.pci, Some("12".to_string()));
+        assert_eq!(telemetry.earfcn, Some("1650".to_string()));
+    }
+
+    #[test]
+    fn test_parse_qeng_wcdma_servingcell() {
+        let raw = "+QENG: \"servingcell\",\"NOCONN\",\"WCDMA\",460,01,4521,123456,10713,123,0,-85,-7,0,0,0,0,0";
+        let mut telemetry = crate::actor::telemetry::TelemetryData::default();
+        parse_qeng(raw, &mut telemetry);
+
+        assert_eq!(telemetry.network_mode, Some("WCDMA".to_string()));
+        assert_eq!(telemetry.mccmnc, Some("46001".to_string()));
+        assert_eq!(telemetry.cell_id, Some("123456".to_string()));
+        assert_eq!(telemetry.tac, Some("4521".to_string()));
+        assert_eq!(telemetry.earfcn, Some("10713".to_string()));
+        assert_eq!(telemetry.pci, Some("123".to_string()));
+    }
+
+    #[test]
+    fn test_parse_qcainfo_rm502q_lte_pcc_and_lowercase_scc() {
+        // RM502Q-AE 实测 QCAINFO：10 字段 LTE PCC（index 4 是 state=1，index 5 是 PCI=414）
+        // 以及小写 "scc" 行（index 4 是 state=2，index 5 是 PCI=41）
+        let raw = "+QCAINFO: \"PCC\",1850,100,\"LTE BAND 3\",1,414,-76,-10,-43,9\n\
+                   +QCAINFO: \"scc\",2435,25,\"LTE BAND 5\",2,41,-88,-16,-55,-2";
+        let mut telemetry = crate::actor::telemetry::TelemetryData::default();
+        parse_qcainfo(raw, &mut telemetry);
+
+        assert_eq!(telemetry.bands, Some("LTE BAND 3, LTE BAND 5".to_string()));
+        assert_eq!(telemetry.bandwidth, Some("25 MHz (20+5)".to_string()));
+        assert_eq!(telemetry.earfcn, Some("1850, 2435".to_string()));
+        assert_eq!(telemetry.pci, Some("414, 41".to_string()));
+    }
+
+    #[test]
+    fn test_parse_qeng_neighbour_intra_inter() {
+        let raw = "+QENG: \"neighbourcell intra\",\"LTE\",38950,276,-3,-88,-65,0,37,7,16,6,44\n\
+                   +QENG: \"neighbourcell inter\",\"LTE\",1650,102,-11,-96,-72,5,25\n\
+                   OK\r\n";
+        let cells = parse_qeng_neighbour(raw);
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].rat, "LTE");
+        assert_eq!(cells[0].earfcn, "38950");
+        assert_eq!(cells[0].pci, "276");
+        assert_eq!(cells[0].rsrq, "-3");
+        assert_eq!(cells[0].rsrp, "-88");
+        assert_eq!(cells[1].earfcn, "1650");
+        assert_eq!(cells[1].pci, "102");
+    }
+
+    #[test]
+    fn test_parse_cgpaddr_ipv6_only_in_first_slot() {
+        let raw = "+CGPADDR: 1,\"36.9.129.112.11.10.92.211.24.190.51.33.74.23.82.57\"";
+        let mut telemetry = crate::actor::telemetry::TelemetryData::default();
+        parse_cgpaddr(raw, &mut telemetry);
+        assert!(telemetry.ipv4.is_none());
+        assert_eq!(
+            telemetry.ipv6,
+            Some("2409:8170:b0a:5cd3:18be:3321:4a17:5239".to_string())
+        );
     }
 }
 

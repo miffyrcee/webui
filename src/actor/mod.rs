@@ -428,6 +428,20 @@ pub async fn handle_at_request(
                 .send(serde_json::json!({ "type": "imei_res", "data": parsed }));
         }
         AtAction::SetEthConfig { driver, pcie_rc } => {
+            let profile = backend.device_profile();
+            if !profile.has_eth_driver {
+                let msg = format!(
+                    "当前模组 ({}) 不支持 M.2 PCIe 转网口驱动 (AT+QETH=\"eth_driver\")",
+                    profile.name
+                );
+                push_log("WARN", "Actor", &msg);
+                let _ = req.resp_tx.send(serde_json::json!({
+                    "type": "eth_res",
+                    "data": { "success": false, "msg": msg }
+                }));
+                return;
+            }
+            let driver = sanitize_at_param(&driver);
             push_log(
                 "INFO",
                 "Actor",

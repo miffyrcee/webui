@@ -10,20 +10,13 @@ import {
   parseCmgl,
   extractPercent,
   extractSlashPercent,
+  normalizeDeviceProfile,
+  filterUsbModes,
 } from './contract.js';
 import { createWs } from './ws.js';
 import { btnVariants, cardVariants, badgeVariants, inputVariants } from './cva.js';
 
 // ---- 常量 ----
-const NR5G_BANDS = ['1', '3', '5', '7', '8', '20', '28', '38', '41', '71', '77', '78', '79'];
-const LTE_BANDS = ['1', '3', '5', '7', '8', '20', '28', '34', '38', '39', '40', '41'];
-const USB_MODES = [
-  { value: 0, name: 'RMNET', desc: 'Qualcomm QMI' },
-  { value: 1, name: 'ECM', desc: 'Linux/Mac 免驱' },
-  { value: 2, name: 'MBIM', desc: 'Win10/11 原生' },
-  { value: 3, name: 'RNDIS', desc: 'Windows 免驱' },
-  { value: 5, name: 'NCM', desc: '高速网卡 (RM520N)' },
-];
 const MODE_NAMES = {
   0: 'RMNET (QMI)',
   1: 'ECM (Linux/Mac 免驱)',
@@ -34,6 +27,8 @@ const MODE_NAMES = {
 };
 
 // ---- 全局响应式状态 ----
+const device = reactive(normalizeDeviceProfile(null));
+
 const ui = reactive({
   currentTab: 'dashboard',
   theme: 'dark',
@@ -148,6 +143,8 @@ const bandLockPreview = computed(() => {
   const prefix = net.bandRat === 'nr5g' ? 'n' : 'B';
   return bands.length > 0 ? bands.map((b) => prefix + b).join(':') : 'all (出厂全频段)';
 });
+
+const availableUsbModes = computed(() => filterUsbModes(device.supported_usb_modes));
 
 // ---- 工具函数 ----
 
@@ -275,6 +272,10 @@ function connectNet(connect) {
 }
 
 function setSimSlot(slot) {
+  if (!device.dual_sim && slot !== 1) {
+    net.simSlotStatusText = `✗ ${device.badge} 仅支持单卡槽 (SIM 1)`;
+    return;
+  }
   net.simSlotStatusText = `⏳ 正在切换至 SIM ${slot}...`;
   request(ACTIONS.SET_SIM_SLOT, payload.setSimSlot(slot), { expect: TYPES.SIM_SLOT_RES, intent: slot });
 }
@@ -375,6 +376,10 @@ function deactivateMbn() {
 }
 
 function applyEthConfig() {
+  if (!device.has_eth_driver) {
+    net.eth.statusText = `✗ ${device.badge} 不支持 M.2 转以太网口驱动`;
+    return;
+  }
   net.eth.statusText = '⏳ 下发网口配置...';
   request(ACTIONS.SET_ETH_CONFIG, payload.setEthConfig({ driver: net.eth.driver, pcie_rc: net.eth.pcieRc === '1' }), {
     expect: TYPES.ETH_RES,
@@ -477,6 +482,13 @@ onMounted(() => {
 
   const HANDLERS = {
     [TYPES.STATIC_INFO]: (data) => {
+      if (data?.device_profile) {
+        const normalized = normalizeDeviceProfile(data.device_profile);
+        Object.assign(device, normalized);
+        document.title = `${device.badge} 5G WebUI`;
+        net.selectedNr5gBands = net.selectedNr5gBands.filter((b) => device.nr_bands.includes(b));
+        net.selectedLteBands = net.selectedLteBands.filter((b) => device.lte_bands.includes(b));
+      }
       if (data?.firmware_version) ui.firmwareVersion = data.firmware_version;
       if (data?.active_sim) telemetry.active_sim = data.active_sim;
       if (data?.network_provider) telemetry.network_provider = data.network_provider;
@@ -565,6 +577,9 @@ onMounted(() => {
     },
     [TYPES.USB_CONFIG_INFO]: (data) => {
       if (data?.success && data.config) {
+        if (Array.isArray(data.config.supported_modes) && data.config.supported_modes.length > 0) {
+          device.supported_usb_modes = data.config.supported_modes.map(Number);
+        }
         usb.mode = data.config.usbnet_mode;
         usb.current = {
           name: data.config.usbnet_supported ? MODE_NAMES[data.config.usbnet_mode] || '未知' : 'N/A',
@@ -721,7 +736,7 @@ onMounted(() => {
         <div class="p-5 border-b border-base-300 flex items-center justify-between">
           <div class="flex items-center gap-2">
             <span class="text-2xl font-black tracking-wider text-primary">Argon</span>
-            <span :class="badgeVariants({ intent: 'primary' })">RM520N</span>
+            <span :class="badgeVariants({ intent: 'primary' })">{{ device.badge }}</span>
           </div>
           <div
             class="w-2.5 h-2.5 rounded-full"
@@ -855,6 +870,8 @@ onMounted(() => {
                       type="button"
                       class="btn btn-xs join-item flex-1"
                       :class="telemetry.active_sim.includes('2') ? 'btn-primary' : 'btn-ghost'"
+                      :disabled="!device.dual_sim"
+                      :title="device.dual_sim ? '切换至 SIM 2' : `${device.badge} 仅支持单卡槽`"
                       @click="setSimSlot(2)"
                     >
                       SIM 2
@@ -1057,17 +1074,23 @@ onMounted(() => {
           <!-- M.2 转网口 / IP 直通 / IMEI -->
           <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div :class="cardVariants()" class="p-4 space-y-3">
-              <div class="font-bold text-xs uppercase text-primary border-b border-base-300 pb-2">M.2 转以太网口</div>
-              <select v-model="net.eth.driver" class="select select-bordered select-xs w-full">
+              <div class="font-bold text-xs uppercase text-primary border-b border-base-300 pb-2 flex items-center justify-between">
+                <span>M.2 转以太网口</span>
+                <span v-if="!device.has_eth_driver" :class="badgeVariants({ intent: 'warning' })">不支持</span>
+              </div>
+              <div v-if="!device.has_eth_driver" class="text-[11px] opacity-70">
+                当前模组 ({{ device.badge }}) 不支持 AT+QETH 网卡驱动配置。
+              </div>
+              <select v-model="net.eth.driver" :disabled="!device.has_eth_driver" class="select select-bordered select-xs w-full">
                 <option value="r8125">Realtek RTL8125 (2.5G 推荐)</option>
                 <option value="r8168">Realtek RTL8168/8111 (千兆)</option>
                 <option value="aqc107">Aquantia AQC107 (万兆)</option>
               </select>
-              <select v-model="net.eth.pcieRc" class="select select-bordered select-xs w-full">
+              <select v-model="net.eth.pcieRc" :disabled="!device.has_eth_driver" class="select select-bordered select-xs w-full">
                 <option value="1">RC 主机模式</option>
                 <option value="0">EP 从机直通模式</option>
               </select>
-              <button type="button" :class="btnVariants({ intent: 'primary', size: 'sm', block: true })" @click="applyEthConfig">
+              <button type="button" :disabled="!device.has_eth_driver" :class="btnVariants({ intent: 'primary', size: 'sm', block: true })" @click="applyEthConfig">
                 应用网口配置
               </button>
               <div class="text-[11px] font-mono min-h-[16px]">{{ net.eth.statusText }}</div>
@@ -1114,7 +1137,7 @@ onMounted(() => {
               <div class="flex flex-wrap gap-1.5 pt-2">
                 <template v-if="net.bandRat === 'nr5g'">
                   <button
-                    v-for="b in NR5G_BANDS"
+                    v-for="b in device.nr_bands"
                     :key="b"
                     type="button"
                     class="btn btn-xs"
@@ -1126,7 +1149,7 @@ onMounted(() => {
                 </template>
                 <template v-else>
                   <button
-                    v-for="b in LTE_BANDS"
+                    v-for="b in device.lte_bands"
                     :key="b"
                     type="button"
                     class="btn btn-xs"
@@ -1367,7 +1390,7 @@ onMounted(() => {
             <div class="font-bold text-xs uppercase text-primary border-b border-base-300 pb-2">USB 网络模式控制</div>
             <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
               <button
-                v-for="m in USB_MODES"
+                v-for="m in availableUsbModes"
                 :key="m.value"
                 type="button"
                 class="btn btn-sm flex flex-col items-center justify-center h-auto py-2"

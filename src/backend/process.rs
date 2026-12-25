@@ -270,19 +270,20 @@ pub async fn fetch_network_provider(serial_path: &str) -> String {
 }
 
 /// 将 QCAINFO 的 band 字段分类为 (NR 频段号, LTE 频段号)。
-/// 兼容三种固件输出：`"NR5G BAND 41"`、`"LTE BAND 3"`、裸数字（>100 视为 NR）。
+/// 兼容三种固件输出：`"NR5G BAND 41"`、`"LTE BAND 3"`、裸数字（>100 视为 NR），忽略大小写。
 fn classify_qcainfo_band(band: &str) -> (Option<u32>, Option<u32>) {
-    if let Some(num) = band
+    let upper = band.trim().to_ascii_uppercase();
+    if let Some(num) = upper
         .strip_prefix("NR5G BAND ")
         .and_then(|s| s.trim().parse::<u32>().ok())
     {
         (Some(num), None)
-    } else if let Some(num) = band
+    } else if let Some(num) = upper
         .strip_prefix("LTE BAND ")
         .and_then(|s| s.trim().parse::<u32>().ok())
     {
         (None, Some(num))
-    } else if let Ok(band_num) = band.parse::<u32>() {
+    } else if let Ok(band_num) = upper.parse::<u32>() {
         if band_num > 100 {
             (Some(band_num), None)
         } else {
@@ -291,6 +292,23 @@ fn classify_qcainfo_band(band: &str) -> (Option<u32>, Option<u32>) {
     } else {
         (None, None)
     }
+}
+
+/// 从 `AT+QCFG="usbnet"` 原始响应中解析模式编号，兼容 `+QCFG: "usbnet",1` 与无空格 `+QCFG:"usbnet",1`。
+pub fn parse_qcfg_usbnet(resp: &str) -> Option<u8> {
+    resp.lines().find_map(|l| {
+        let trimmed = l.trim();
+        let body = trimmed
+            .strip_prefix("+QCFG:")
+            .or_else(|| trimmed.strip_prefix("+qcfg:"))?
+            .trim();
+        let mut parts = body.split(',');
+        let key = parts.next()?.trim().trim_matches('"');
+        if !key.eq_ignore_ascii_case("usbnet") {
+            return None;
+        }
+        parts.next()?.trim().trim_matches('"').parse::<u8>().ok()
+    })
 }
 
 pub async fn query_device_bands(serial_path: &str) -> String {
@@ -357,25 +375,35 @@ pub async fn query_device_bands(serial_path: &str) -> String {
     }
 }
 
+/// 从单条 AT 命令原始响应中提取第一条有效业务行。
+/// 跳过空白行、命令回显（AT+...）、终止符（OK / ERROR / +CME/+CMS ERROR）及常见启动 URC（RDY / +QIND / +QUSIM）。
+pub fn extract_first_data_line(resp: &str) -> Option<String> {
+    resp.lines().find_map(|l| {
+        let trimmed = l.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if trimmed.is_empty()
+            || upper == "OK"
+            || upper == "ERROR"
+            || upper == "RDY"
+            || upper.starts_with("AT+")
+            || upper.starts_with("AT&")
+            || upper.starts_with("+CME ERROR:")
+            || upper.starts_with("+CMS ERROR:")
+            || upper.starts_with("+QIND:")
+            || upper.starts_with("+QUSIM:")
+        {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
 pub async fn send_at_get_line(serial_path: &str, cmd: &str) -> Option<String> {
     send_at_command_inner(serial_path, cmd)
         .await
         .ok()
-        .and_then(|resp| {
-            resp.lines().find_map(|l| {
-                let trimmed = l.trim();
-                if !trimmed.is_empty()
-                    && !trimmed.contains("OK")
-                    && !trimmed.contains("ERROR")
-                    && !trimmed.starts_with("AT+")
-                    && !trimmed.starts_with("+CME ERROR:")
-                {
-                    Some(trimmed.to_string())
-                } else {
-                    None
-                }
-            })
-        })
+        .and_then(|resp| extract_first_data_line(&resp))
 }
 
 #[cfg(test)]
@@ -472,12 +500,43 @@ mod tests {
     #[test]
     fn classify_qcainfo_band_variants() {
         assert_eq!(classify_qcainfo_band("NR5G BAND 41"), (Some(41), None));
+        assert_eq!(classify_qcainfo_band("nr5g band 78"), (Some(78), None));
         // 部分固件带 "LTE BAND " 前缀，不可因 parse::<u32>() 失败而丢失
         assert_eq!(classify_qcainfo_band("LTE BAND 3"), (None, Some(3)));
+        assert_eq!(classify_qcainfo_band("lte band 7"), (None, Some(7)));
         // 裸数字默认按 LTE 处理（NR 输出带 "NR5G BAND " 前缀，避免 n41/B41 歧义）
         assert_eq!(classify_qcainfo_band("3"), (None, Some(3)));
         // 仅超大数值（>100，如 mmWave n257）才回退判定为 NR
         assert_eq!(classify_qcainfo_band("257"), (Some(257), None));
         assert_eq!(classify_qcainfo_band("-"), (None, None));
+    }
+
+    #[test]
+    fn extract_first_data_line_skips_urc_and_echo() {
+        let raw = "RDY\r\n+QIND: SMS DONE\r\nAT+CGMM\r\nRM502Q-AE\r\nOK\r\n";
+        assert_eq!(extract_first_data_line(raw).as_deref(), Some("RM502Q-AE"));
+    }
+
+    #[test]
+    fn extract_first_data_line_keeps_ok_substring() {
+        // 固件或型号名若包含 OK 子串，不应被误判为终止符 OK
+        let raw = "AT+CGMR\r\nRM502QOK11A04M4G\r\nOK\r\n";
+        assert_eq!(
+            extract_first_data_line(raw).as_deref(),
+            Some("RM502QOK11A04M4G")
+        );
+    }
+
+    #[test]
+    fn parse_qcfg_usbnet_with_and_without_space() {
+        assert_eq!(
+            parse_qcfg_usbnet("AT+QCFG=\"usbnet\"\r\n+QCFG: \"usbnet\",1\r\nOK\r\n"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_qcfg_usbnet("+QCFG:\"usbnet\",2\r\nOK\r\n"),
+            Some(2)
+        );
+        assert_eq!(parse_qcfg_usbnet("OK\r\n"), None);
     }
 }

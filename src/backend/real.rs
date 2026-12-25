@@ -641,7 +641,7 @@ impl HardwareBackend for RealBackend {
         let (usbnet_mode, usbnet_supported) = match &usbnet_resp {
             Ok(resp) => match parse_qcfg_usbnet(resp) {
                 Some(mode) => (mode, true),
-                None => (0, true),
+                None => (0, false),
             },
             Err(_) => (0, false),
         };

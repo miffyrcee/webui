@@ -12,9 +12,14 @@ use crate::device::DeviceProfile;
 
 /// 安全递减活跃视图计数器（防止下溢翻转为 usize::MAX）
 pub fn safe_dec_active_views(atomic: &AtomicUsize) {
-    let _ = atomic.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |val| {
-        Some(val.saturating_sub(1))
-    });
+    let mut current = atomic.load(Ordering::SeqCst);
+    loop {
+        let next = current.saturating_sub(1);
+        match atomic.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
 }
 
 /// RAII Guard：保证 handle_ws 退出时自动递减 active_views，防止 Panic/Cancel 计数泄露

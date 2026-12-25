@@ -26,6 +26,35 @@ const MODE_NAMES = {
   5: 'NCM (SDX62 高速网卡)',
 };
 
+const TAB_META = {
+  dashboard: { title: '仪表盘', sub: '实时遥测与射频概览' },
+  network: { title: '蜂窝与射频', sub: '接入配置、锁频锁区与诊断' },
+  sms: { title: '短信中心', sub: '收件箱与短信发送' },
+  usb: { title: 'USB 配置', sub: '枚举协议与网卡模式' },
+  logs: { title: '系统日志', sub: '后端实时环形日志' },
+};
+
+const SPEC_LABELS = {
+  manufacturer: '制造商',
+  model: '模组型号',
+  firmwareVersion: '固件版本',
+  imei: 'IMEI',
+  serial: '序列号',
+  simStatus: 'SIM 状态',
+  hwVersion: '硬件版本',
+  moduleType: '模块类型',
+  imsi: 'IMSI',
+  iccid: 'ICCID',
+  phone: '本机号码',
+  netStatus: '注册状态',
+  signal: '信号强度',
+  temperature: '温度',
+  bands: '支持频段',
+  maxRate: '理论速率',
+  volte: 'VoLTE',
+  gnss: 'GNSS 定位',
+};
+
 // ---- 全局响应式状态 ----
 const device = reactive(normalizeDeviceProfile(null));
 
@@ -146,6 +175,15 @@ const bandLockPreview = computed(() => {
 
 const availableUsbModes = computed(() => filterUsbModes(device.supported_usb_modes));
 
+const currentTabMeta = computed(() => TAB_META[ui.currentTab] || { title: ui.currentTab, sub: '' });
+
+const usbGridClass = computed(() => {
+  const n = availableUsbModes.value.length;
+  if (n <= 4) return 'grid-cols-2 lg:grid-cols-4';
+  if (n === 5) return 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5';
+  return 'grid-cols-2 sm:grid-cols-3';
+});
+
 // ---- 工具函数 ----
 
 /**
@@ -183,6 +221,8 @@ async function copyText(text) {
   }
 }
 
+let copyToastTimer = null;
+
 async function showCopy(text) {
   if (!text || text === '--') return;
   const ok = await copyText(text);
@@ -193,12 +233,17 @@ async function showCopy(text) {
       : text
     : '复制失败，请手动选中复制';
   ui.copyToast.show = true;
-  setTimeout(() => (ui.copyToast.show = false), 2000);
+  if (copyToastTimer) clearTimeout(copyToastTimer);
+  copyToastTimer = setTimeout(() => {
+    ui.copyToast.show = false;
+    copyToastTimer = null;
+  }, 2000);
 }
 
 function toggleTheme() {
   ui.theme = ui.theme === 'dark' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', ui.theme);
+  document.documentElement.classList.toggle('dark', ui.theme === 'dark');
   localStorage.setItem('theme', ui.theme);
 }
 
@@ -479,6 +524,7 @@ onMounted(() => {
   const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
   ui.theme = saved || (prefersDark ? 'dark' : 'light');
   document.documentElement.setAttribute('data-theme', ui.theme);
+  document.documentElement.classList.toggle('dark', ui.theme === 'dark');
 
   const HANDLERS = {
     [TYPES.STATIC_INFO]: (data) => {
@@ -729,86 +775,123 @@ onMounted(() => {
 
     <!-- 左侧菜单 Sidebar -->
     <aside
-      class="fixed md:static inset-y-0 left-0 w-64 bg-base-100 border-r border-base-300 flex flex-col justify-between z-30 transition-transform duration-200"
+      class="fixed md:static inset-y-0 left-0 w-64 bg-base-100 border-r border-base-300 flex flex-col justify-between z-30 transition-transform duration-200 shadow-sm"
       :class="ui.mobileMenuOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'"
     >
       <div>
-        <div class="p-5 border-b border-base-300 flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <span class="text-2xl font-black tracking-wider text-primary">Argon</span>
-            <span :class="badgeVariants({ intent: 'primary' })">{{ device.badge }}</span>
+        <div class="p-5 border-b border-base-300 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <div class="brand-mark">
+              <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
+              </svg>
+            </div>
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5">
+                <span class="text-lg font-black tracking-wide text-primary leading-none">Argon</span>
+                <span :class="badgeVariants({ intent: 'primary', size: 'xs' })" class="truncate max-w-[92px]">{{ device.badge }}</span>
+              </div>
+              <div class="text-[10px] opacity-50 tracking-wider mt-1 truncate">5G CELLULAR CONSOLE</div>
+            </div>
           </div>
           <div
-            class="w-2.5 h-2.5 rounded-full"
+            class="w-2.5 h-2.5 rounded-full shrink-0"
             :class="wsState.connected ? 'bg-success animate-pulse' : 'bg-error'"
+            :title="wsState.connected ? 'WebSocket 已连接' : 'WebSocket 已断开'"
           ></div>
         </div>
 
-        <ul class="menu p-3 gap-1 text-sm font-medium">
-          <li>
-            <a :class="{ active: ui.currentTab === 'dashboard' }" @click="switchTab('dashboard')">
-              仪表盘 Dashboard
-            </a>
-          </li>
-          <li>
-            <a :class="{ active: ui.currentTab === 'network' }" @click="switchTab('network')">
-              蜂窝与射频 Network &amp; RF
-            </a>
-          </li>
-          <li>
-            <a :class="{ active: ui.currentTab === 'sms' }" @click="switchTab('sms')">
-              短信中心 SMS
-            </a>
-          </li>
-          <li>
-            <a :class="{ active: ui.currentTab === 'usb' }" @click="switchTab('usb')">
-              USB 配置
-            </a>
-          </li>
-          <li>
-            <a :class="{ active: ui.currentTab === 'logs' }" @click="switchTab('logs')">
-              系统日志 Logs
-            </a>
-          </li>
-        </ul>
+        <nav class="p-3 space-y-1">
+          <a class="sidebar-nav-link" :class="{ active: ui.currentTab === 'dashboard' }" @click="switchTab('dashboard')">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 5a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1V5zm10 0a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1V5zM4 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1v-4zm10 0a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z" />
+            </svg>
+            <span>仪表盘</span>
+          </a>
+          <a class="sidebar-nav-link" :class="{ active: ui.currentTab === 'network' }" @click="switchTab('network')">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
+            </svg>
+            <span>蜂窝与射频</span>
+          </a>
+          <a class="sidebar-nav-link" :class="{ active: ui.currentTab === 'sms' }" @click="switchTab('sms')">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+            </svg>
+            <span>短信中心</span>
+          </a>
+          <a class="sidebar-nav-link" :class="{ active: ui.currentTab === 'usb' }" @click="switchTab('usb')">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z" />
+            </svg>
+            <span>USB 配置</span>
+          </a>
+          <a class="sidebar-nav-link" :class="{ active: ui.currentTab === 'logs' }" @click="switchTab('logs')">
+            <svg aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+            </svg>
+            <span>系统日志</span>
+          </a>
+        </nav>
       </div>
 
-      <div class="p-4 border-t border-base-300 text-[10px] text-center opacity-60">
-        固件版本: <span class="font-bold">{{ ui.firmwareVersion }}</span>
+      <div class="p-4 border-t border-base-300 space-y-1.5 text-[11px]">
+        <div class="flex items-center justify-between opacity-70">
+          <span>链路状态</span>
+          <span class="font-semibold" :class="wsState.connected ? 'text-success' : 'text-error'">
+            {{ wsState.connected ? '在线' : '离线' }}
+          </span>
+        </div>
+        <div class="text-[10px] opacity-55 truncate" :title="ui.firmwareVersion">
+          固件: <span class="font-mono font-semibold">{{ ui.firmwareVersion }}</span>
+        </div>
       </div>
     </aside>
 
     <div
       v-if="ui.mobileMenuOpen"
       @click="ui.mobileMenuOpen = false"
-      class="fixed inset-0 bg-black/40 z-20 md:hidden"
+      class="fixed inset-0 bg-black/40 backdrop-blur-[1px] z-20 md:hidden"
     ></div>
 
     <!-- 右侧主体内容容器 -->
     <div class="flex-1 flex flex-col h-screen overflow-hidden">
       <!-- 顶栏 Header -->
-      <header class="navbar bg-base-100 border-b border-base-300 px-4 sm:px-8 shrink-0 z-10 justify-between">
-        <div class="flex items-center gap-2">
+      <header class="navbar topbar-glass bg-base-100/90 border-b border-base-300 px-4 sm:px-6 shrink-0 z-10 justify-between min-h-[60px]">
+        <div class="flex items-center gap-3">
           <button
             type="button"
-            class="btn btn-ghost btn-sm md:hidden"
+            class="btn btn-ghost btn-square btn-sm md:hidden"
+            aria-label="展开导航菜单"
             @click="ui.mobileMenuOpen = !ui.mobileMenuOpen"
           >
-            ☰
+            <svg aria-hidden="true" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
           </button>
-          <span class="text-xs font-bold tracking-widest uppercase opacity-70">
-            {{ ui.currentTab.toUpperCase() }} CONTROL
-          </span>
+          <div>
+            <h1 class="text-sm sm:text-base font-bold leading-tight">{{ currentTabMeta.title }}</h1>
+            <p class="text-[11px] opacity-55 hidden sm:block leading-tight mt-0.5">{{ currentTabMeta.sub }}</p>
+          </div>
         </div>
 
-        <div class="flex items-center gap-3">
-          <span :class="badgeVariants({ intent: 'info' })">Auto Refresh On</span>
-          <button type="button" class="btn btn-ghost btn-circle btn-sm" @click="toggleTheme" title="切换主题">
-            <span v-if="ui.theme === 'dark'">🌙</span>
-            <span v-else>☀️</span>
+        <div class="flex items-center gap-2">
+          <span :class="badgeVariants({ intent: 'info', size: 'sm' })" class="gap-1.5 font-mono hidden sm:inline-flex">
+            <span class="w-1.5 h-1.5 rounded-full bg-current opacity-80"></span>
+            {{ telemetry.refreshRate }}s 刷新
+          </span>
+          <button type="button" class="btn btn-ghost btn-circle btn-sm" @click="toggleTheme" :title="ui.theme === 'dark' ? '切换为亮色主题' : '切换为暗色主题'" aria-label="切换主题">
+            <svg v-if="ui.theme === 'dark'" aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364l-.707.707M6.343 17.657l-.707.707m0-12.728l.707.707m12.728 12.728l.707.707M12 8a4 4 0 100 8 4 4 0 000-8z" />
+            </svg>
+            <svg v-else aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
+            </svg>
           </button>
-          <button type="button" class="btn btn-ghost btn-circle btn-sm" @click="handleLogout" title="退出登录">
-            🚪
+          <button type="button" class="btn btn-ghost btn-circle btn-sm hover:text-error" @click="handleLogout" title="退出登录" aria-label="退出登录">
+            <svg aria-hidden="true" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+            </svg>
           </button>
         </div>
       </header>
@@ -817,45 +900,48 @@ onMounted(() => {
       <main class="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
 
         <!-- ===================== 1. Dashboard ===================== -->
-        <div v-show="ui.currentTab === 'dashboard'" class="space-y-6">
-          <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-            <div :class="cardVariants()" class="p-4 flex flex-col justify-between">
-              <span class="text-[10px] font-bold uppercase opacity-60">工作温度</span>
-              <span class="text-xl font-black text-warning mt-2">{{ telemetry.temperature }}</span>
+        <div v-show="ui.currentTab === 'dashboard'" class="tab-panel space-y-6">
+          <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3.5">
+            <div :class="cardVariants()" class="kpi-card p-4 flex flex-col justify-between">
+              <span class="text-[10px] font-bold tracking-wider uppercase opacity-55">工作温度</span>
+              <span class="text-xl font-black text-warning mt-2.5 num-tabular">{{ telemetry.temperature }}</span>
             </div>
-            <div :class="cardVariants()" class="p-4 flex flex-col justify-between">
-              <span class="text-[10px] font-bold uppercase opacity-60">SIM 状态</span>
-              <span class="text-xl font-black text-primary mt-2">{{ telemetry.sim_status }}</span>
+            <div :class="cardVariants()" class="kpi-card p-4 flex flex-col justify-between">
+              <span class="text-[10px] font-bold tracking-wider uppercase opacity-55">SIM 状态</span>
+              <span class="text-xl font-black text-primary mt-2.5">{{ telemetry.sim_status }}</span>
             </div>
-            <div :class="cardVariants()" class="p-4 flex flex-col justify-between">
-              <span class="text-[10px] font-bold uppercase opacity-60">信号质量</span>
-              <span class="text-xl font-black text-info mt-2">{{ telemetry.signal_percentage }}</span>
+            <div :class="cardVariants()" class="kpi-card p-4 flex flex-col justify-between">
+              <span class="text-[10px] font-bold tracking-wider uppercase opacity-55">信号质量</span>
+              <span class="text-xl font-black text-info mt-2.5 num-tabular">{{ telemetry.signal_percentage }}</span>
             </div>
-            <div :class="cardVariants()" class="p-4 flex flex-col justify-between">
-              <span class="text-[10px] font-bold uppercase opacity-60">网络链路</span>
-              <span class="text-xl font-black text-success mt-2">{{ telemetry.internet_connection }}</span>
+            <div :class="cardVariants()" class="kpi-card p-4 flex flex-col justify-between">
+              <span class="text-[10px] font-bold tracking-wider uppercase opacity-55">网络链路</span>
+              <span class="text-xl font-black text-success mt-2.5">{{ telemetry.internet_connection }}</span>
             </div>
-            <div :class="cardVariants()" class="p-4 flex flex-col justify-between">
-              <span class="text-[10px] font-bold uppercase opacity-60">CPU 负载</span>
-              <span class="text-xl font-black text-error mt-2">{{ telemetry.cpu_usage }}</span>
-              <progress class="progress progress-error w-full mt-2" :value="telemetry.cpuPercent" max="100"></progress>
+            <div :class="cardVariants()" class="kpi-card p-4 flex flex-col justify-between">
+              <span class="text-[10px] font-bold tracking-wider uppercase opacity-55">CPU 负载</span>
+              <span class="text-xl font-black text-error mt-2.5 num-tabular">{{ telemetry.cpu_usage }}</span>
+              <progress class="progress progress-error w-full h-1.5 mt-2.5" :value="telemetry.cpuPercent" max="100"></progress>
             </div>
-            <div :class="cardVariants()" class="p-4 flex flex-col justify-between">
-              <span class="text-[10px] font-bold uppercase opacity-60">内存占用</span>
-              <span class="text-xl font-black text-secondary mt-2">{{ telemetry.memory_usage }}</span>
-              <progress class="progress progress-secondary w-full mt-2" :value="telemetry.memoryPercent" max="100"></progress>
+            <div :class="cardVariants()" class="kpi-card p-4 flex flex-col justify-between">
+              <span class="text-[10px] font-bold tracking-wider uppercase opacity-55">内存占用</span>
+              <span class="text-xl font-black text-secondary mt-2.5 num-tabular">{{ telemetry.memory_usage }}</span>
+              <progress class="progress progress-secondary w-full h-1.5 mt-2.5" :value="telemetry.memoryPercent" max="100"></progress>
             </div>
           </div>
 
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <!-- 网络基础参数 -->
             <div :class="cardVariants()">
-              <div class="p-4 border-b border-base-300 font-bold text-xs uppercase text-primary">网络架构参数</div>
+              <div class="panel-header">
+                <span class="font-bold text-xs tracking-wider uppercase text-primary">网络架构参数</span>
+                <span class="text-[10px] opacity-50">点击磁贴可复制</span>
+              </div>
               <div class="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                <div class="bg-base-200 p-2.5 rounded-lg flex flex-col justify-between">
-                  <div class="flex justify-between items-center">
-                    <span class="opacity-60 text-[10px]">卡槽控制</span>
-                    <span class="text-primary text-[10px]">{{ net.simSlotStatusText }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl flex flex-col justify-between">
+                  <div class="flex justify-between items-center gap-2">
+                    <span class="opacity-60 text-[10px] font-semibold">卡槽控制</span>
+                    <span class="text-primary text-[10px] truncate">{{ net.simSlotStatusText }}</span>
                   </div>
                   <div class="join w-full mt-2">
                     <button
@@ -879,46 +965,46 @@ onMounted(() => {
                   </div>
                 </div>
 
-                <div class="bg-base-200 p-2.5 rounded-lg" @click="showCopy(telemetry.network_provider)">
-                  <span class="opacity-60 text-[10px] block">运营商</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile" title="点击复制运营商" @click="showCopy(telemetry.network_provider)">
+                  <span class="opacity-60 text-[10px] font-semibold block">运营商</span>
                   <span class="font-bold text-sm truncate block mt-1">{{ telemetry.network_provider }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg" @click="showCopy(telemetry.mccmnc)">
-                  <span class="opacity-60 text-[10px] block">MCCMNC</span>
-                  <span class="font-bold text-sm block mt-1">{{ telemetry.mccmnc }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile" title="点击复制 MCCMNC" @click="showCopy(telemetry.mccmnc)">
+                  <span class="opacity-60 text-[10px] font-semibold block">MCCMNC</span>
+                  <span class="font-bold text-sm num-tabular block mt-1">{{ telemetry.mccmnc }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg" @click="showCopy(telemetry.apn)">
-                  <span class="opacity-60 text-[10px] block">APN</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile" title="点击复制 APN" @click="showCopy(telemetry.apn)">
+                  <span class="opacity-60 text-[10px] font-semibold block">APN</span>
                   <span class="font-bold text-sm block mt-1 uppercase">{{ telemetry.apn }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg" @click="showCopy(telemetry.network_mode)">
-                  <span class="opacity-60 text-[10px] block">网络模式</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile" title="点击复制网络模式" @click="showCopy(telemetry.network_mode)">
+                  <span class="opacity-60 text-[10px] font-semibold block">网络模式</span>
                   <span class="font-bold text-sm block mt-1">{{ telemetry.network_mode }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg" @click="showCopy(telemetry.bandwidth)">
-                  <span class="opacity-60 text-[10px] block">总频宽</span>
-                  <span class="font-bold text-sm block mt-1">{{ telemetry.bandwidth }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile" title="点击复制总频宽" @click="showCopy(telemetry.bandwidth)">
+                  <span class="opacity-60 text-[10px] font-semibold block">总频宽</span>
+                  <span class="font-bold text-sm num-tabular block mt-1">{{ telemetry.bandwidth }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg sm:col-span-2" @click="showCopy(telemetry.bands)">
-                  <span class="opacity-60 text-[10px] block">当前频段</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile sm:col-span-2" title="点击复制当前频段" @click="showCopy(telemetry.bands)">
+                  <span class="opacity-60 text-[10px] font-semibold block">当前频段</span>
                   <span class="font-bold text-sm block mt-1 truncate">{{ telemetry.bands }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg" @click="showCopy(telemetry.ipv4)">
-                  <span class="opacity-60 text-[10px] block">IPv4</span>
-                  <span class="font-bold text-sm text-primary block mt-1">{{ telemetry.ipv4 }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile" title="点击复制 IPv4" @click="showCopy(telemetry.ipv4)">
+                  <span class="opacity-60 text-[10px] font-semibold block">IPv4</span>
+                  <span class="font-bold text-sm text-primary font-mono num-tabular block mt-1">{{ telemetry.ipv4 }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg" @click="showCopy(telemetry.uptime)">
-                  <span class="opacity-60 text-[10px] block">系统运行时间</span>
-                  <span class="font-bold text-sm block mt-1">{{ telemetry.uptime }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile" title="点击复制运行时间" @click="showCopy(telemetry.uptime)">
+                  <span class="opacity-60 text-[10px] font-semibold block">系统运行时间</span>
+                  <span class="font-bold text-sm num-tabular block mt-1">{{ telemetry.uptime }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg sm:col-span-2" @click="showCopy(telemetry.ipv6)">
-                  <span class="opacity-60 text-[10px] block">IPv6</span>
-                  <span class="font-bold text-xs text-primary block mt-1 truncate">{{ telemetry.ipv6 }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile sm:col-span-2" title="点击复制 IPv6" @click="showCopy(telemetry.ipv6)">
+                  <span class="opacity-60 text-[10px] font-semibold block">IPv6</span>
+                  <span class="font-bold text-xs text-primary font-mono block mt-1 truncate">{{ telemetry.ipv6 }}</span>
                 </div>
               </div>
 
-              <div class="p-3 border-t border-base-300 flex justify-between items-center text-xs">
-                <span class="opacity-60">轮询频率</span>
+              <div class="p-3.5 border-t border-base-300 flex justify-between items-center text-xs">
+                <span class="opacity-60">遥测轮询频率</span>
                 <div class="flex gap-2">
                   <select v-model="telemetry.refreshRate" class="select select-bordered select-xs">
                     <option value="3">3 秒</option>
@@ -934,51 +1020,54 @@ onMounted(() => {
 
             <!-- 空口指标 -->
             <div :class="cardVariants()">
-              <div class="p-4 border-b border-base-300 font-bold text-xs uppercase text-primary">物理层空口指标</div>
+              <div class="panel-header">
+                <span class="font-bold text-xs tracking-wider uppercase text-primary">物理层空口指标</span>
+                <span class="text-[10px] opacity-50 font-mono">PCI {{ telemetry.pci }} · ARFCN {{ telemetry.earfcn }}</span>
+              </div>
               <div class="p-4 grid grid-cols-2 gap-3 text-xs">
-                <div class="bg-base-200 p-2.5 rounded-lg">
-                  <span class="opacity-60 text-[10px] block">空口评估</span>
+                <div class="bg-base-200/80 p-3 rounded-xl">
+                  <span class="opacity-60 text-[10px] font-semibold block">空口评估</span>
                   <span class="font-bold text-sm text-primary block mt-1">{{ telemetry.assessment }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg">
-                  <span class="opacity-60 text-[10px] block">累计流量</span>
-                  <span class="font-bold text-sm block mt-1 truncate">{{ telemetry.traffic_stats }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl">
+                  <span class="opacity-60 text-[10px] font-semibold block">累计流量</span>
+                  <span class="font-bold text-sm num-tabular block mt-1 truncate">{{ telemetry.traffic_stats }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg">
-                  <span class="opacity-60 text-[10px] block">CELL ID</span>
-                  <span class="font-bold text-sm block mt-1">{{ telemetry.cell_id }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile" title="点击复制 Cell ID" @click="showCopy(telemetry.cell_id)">
+                  <span class="opacity-60 text-[10px] font-semibold block">CELL ID</span>
+                  <span class="font-bold text-sm font-mono num-tabular block mt-1">{{ telemetry.cell_id }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg">
-                  <span class="opacity-60 text-[10px] block">eNB ID</span>
-                  <span class="font-bold text-sm block mt-1">{{ telemetry.enb_id }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile" title="点击复制 eNB/gNB ID" @click="showCopy(telemetry.enb_id)">
+                  <span class="opacity-60 text-[10px] font-semibold block">eNB / gNB ID</span>
+                  <span class="font-bold text-sm font-mono num-tabular block mt-1">{{ telemetry.enb_id }}</span>
                 </div>
-                <div class="bg-base-200 p-2.5 rounded-lg col-span-2">
-                  <span class="opacity-60 text-[10px] block">TAC 追踪区编码</span>
-                  <span class="font-bold text-sm block mt-1">{{ telemetry.tac }}</span>
+                <div class="bg-base-200/80 p-3 rounded-xl metric-tile col-span-2" title="点击复制 TAC" @click="showCopy(telemetry.tac)">
+                  <span class="opacity-60 text-[10px] font-semibold block">TAC 追踪区编码</span>
+                  <span class="font-bold text-sm font-mono num-tabular block mt-1">{{ telemetry.tac }}</span>
                 </div>
               </div>
 
-              <div class="px-4 pb-4 space-y-3 text-xs border-t border-base-300 pt-3">
+              <div class="px-4 pb-4 space-y-3.5 text-xs border-t border-base-300 pt-3.5">
                 <div>
                   <div class="flex justify-between font-bold">
-                    <span>RSRQ (信噪比质量)</span>
-                    <span>{{ telemetry.ss_rsrq }}</span>
+                    <span>RSRQ <span class="font-normal opacity-55">(参考信号接收质量)</span></span>
+                    <span class="font-mono num-tabular">{{ telemetry.ss_rsrq }}</span>
                   </div>
-                  <progress class="progress progress-primary w-full mt-1" :value="telemetry.rsrqPercent" max="100"></progress>
+                  <progress class="progress progress-primary w-full h-2 mt-1.5" :value="telemetry.rsrqPercent" max="100"></progress>
                 </div>
                 <div>
                   <div class="flex justify-between font-bold">
-                    <span>RSRP (参考信号接收功率)</span>
-                    <span>{{ telemetry.ss_rsrp }}</span>
+                    <span>RSRP <span class="font-normal opacity-55">(参考信号接收功率)</span></span>
+                    <span class="font-mono num-tabular">{{ telemetry.ss_rsrp }}</span>
                   </div>
-                  <progress class="progress progress-info w-full mt-1" :value="telemetry.rsrpPercent" max="100"></progress>
+                  <progress class="progress progress-info w-full h-2 mt-1.5" :value="telemetry.rsrpPercent" max="100"></progress>
                 </div>
                 <div>
                   <div class="flex justify-between font-bold">
-                    <span>SINR (信号干扰比)</span>
-                    <span>{{ telemetry.sinr }}</span>
+                    <span>SINR <span class="font-normal opacity-55">(信号干扰噪声比)</span></span>
+                    <span class="font-mono num-tabular">{{ telemetry.sinr }}</span>
                   </div>
-                  <progress class="progress progress-success w-full mt-1" :value="telemetry.sinrPercent" max="100"></progress>
+                  <progress class="progress progress-success w-full h-2 mt-1.5" :value="telemetry.sinrPercent" max="100"></progress>
                 </div>
               </div>
             </div>
@@ -987,14 +1076,20 @@ onMounted(() => {
           <!-- 硬件资产折叠抽屉 -->
           <div class="collapse collapse-arrow bg-base-100 border border-base-300 rounded-2xl shadow-sm">
             <input type="checkbox" />
-            <div class="collapse-title text-xs font-bold uppercase text-primary">
-              硬件底层资产规格 &amp; 射频能力 (点击展开)
+            <div class="collapse-title text-xs font-bold tracking-wider uppercase text-primary">
+              硬件底层资产规格 &amp; 射频能力（点击展开）
             </div>
             <div class="collapse-content text-xs space-y-3">
-              <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
-                <div v-for="(val, key) in telemetry.deviceSpecs" :key="key" class="bg-base-200 p-2.5 rounded-lg">
-                  <span class="opacity-60 text-[10px] block uppercase">{{ key }}</span>
-                  <span class="font-bold truncate block mt-0.5" @click="showCopy(val)">{{ val }}</span>
+              <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 pt-2">
+                <div
+                  v-for="(val, key) in telemetry.deviceSpecs"
+                  :key="key"
+                  class="bg-base-200/80 p-3 rounded-xl metric-tile"
+                  :title="`点击复制 ${SPEC_LABELS[key] || key}`"
+                  @click="showCopy(val)"
+                >
+                  <span class="opacity-60 text-[10px] font-semibold block">{{ SPEC_LABELS[key] || key }}</span>
+                  <span class="font-bold font-mono text-xs truncate block mt-1">{{ val }}</span>
                 </div>
               </div>
               <div class="flex justify-end pt-2">
@@ -1007,7 +1102,7 @@ onMounted(() => {
         </div>
 
         <!-- ===================== 2. Network & RF ===================== -->
-        <div v-show="ui.currentTab === 'network'" class="space-y-6">
+        <div v-show="ui.currentTab === 'network'" class="tab-panel space-y-6">
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <!-- APN 与拨号 -->
             <div :class="cardVariants()" class="p-4 space-y-3">
@@ -1193,7 +1288,13 @@ onMounted(() => {
                 <input v-model="net.cellLock.pci" type="number" placeholder="PCI" :class="inputVariants({ size: 'sm' })" />
                 <input v-model="net.cellLock.earfcn" type="number" placeholder="EARFCN" :class="inputVariants({ size: 'sm' })" />
               </div>
-              <input v-model="net.cellLock.band" type="number" placeholder="Band (5G必填)" :class="inputVariants({ size: 'sm' })" />
+              <input
+                v-model="net.cellLock.band"
+                type="number"
+                :disabled="net.cellLock.tech !== '5g'"
+                :placeholder="net.cellLock.tech === '5g' ? 'Band (5G 必填，如 78 / 41)' : '4G 锁小区无需填写 Band'"
+                :class="inputVariants({ size: 'sm' })"
+              />
               <div class="flex gap-2">
                 <button type="button" :class="btnVariants({ intent: 'primary', size: 'sm' })" class="flex-1" @click="applyCellLock">绑定小区</button>
                 <button type="button" :class="btnVariants({ intent: 'error', size: 'sm' })" class="flex-1" @click="unlockCell">解除绑定</button>
@@ -1314,7 +1415,7 @@ onMounted(() => {
         </div>
 
         <!-- ===================== 3. SMS ===================== -->
-        <div v-show="ui.currentTab === 'sms'" class="space-y-6">
+        <div v-show="ui.currentTab === 'sms'" class="tab-panel space-y-6">
           <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <!-- 收件箱 -->
             <div :class="cardVariants()" class="p-4 space-y-3 lg:col-span-1">
@@ -1322,20 +1423,21 @@ onMounted(() => {
                 <span class="font-bold text-xs uppercase text-primary">短信收件箱</span>
                 <button type="button" :class="btnVariants({ intent: 'primary', size: 'xs' })" @click="refreshSms">读取列表</button>
               </div>
-              <div class="divide-y divide-base-300 max-h-96 overflow-y-auto">
+              <div class="space-y-1.5 max-h-96 overflow-y-auto pr-1">
                 <div
                   v-for="(msg, idx) in sms.messages"
                   :key="idx"
-                  class="p-2 hover:bg-base-200 cursor-pointer rounded transition-colors text-xs"
+                  class="p-2.5 border cursor-pointer rounded-xl transition-all text-xs"
+                  :class="sms.selectedMsg === msg ? 'bg-primary/10 border-primary/40 shadow-sm' : 'border-transparent hover:bg-base-200'"
                   @click="sms.selectedMsg = msg"
                 >
                   <div class="flex justify-between font-bold">
                     <span>{{ msg.sender }}</span>
-                    <span class="text-[10px] opacity-60">{{ msg.timestamp }}</span>
+                    <span class="text-[10px] opacity-60 font-mono">{{ msg.timestamp }}</span>
                   </div>
                   <div class="truncate opacity-70 mt-1">{{ msg.text }}</div>
                 </div>
-                <div v-if="sms.messages.length === 0" class="p-4 text-center text-xs opacity-50">卡内暂无短信。</div>
+                <div v-if="sms.messages.length === 0" class="p-6 text-center text-xs opacity-50">卡内暂无短信。</div>
               </div>
             </div>
 
@@ -1385,20 +1487,20 @@ onMounted(() => {
         </div>
 
         <!-- ===================== 4. USB ===================== -->
-        <div v-show="ui.currentTab === 'usb'" class="space-y-6">
+        <div v-show="ui.currentTab === 'usb'" class="tab-panel space-y-6">
           <div :class="cardVariants()" class="p-4 space-y-3">
             <div class="font-bold text-xs uppercase text-primary border-b border-base-300 pb-2">USB 网络模式控制</div>
-            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            <div class="grid gap-2.5" :class="usbGridClass">
               <button
                 v-for="m in availableUsbModes"
                 :key="m.value"
                 type="button"
-                class="btn btn-sm flex flex-col items-center justify-center h-auto py-2"
-                :class="usb.mode === m.value ? 'btn-primary' : 'btn-outline'"
+                class="btn btn-sm flex flex-col items-center justify-center h-auto py-3 rounded-xl transition-all"
+                :class="usb.mode === m.value ? 'btn-primary shadow-md' : 'btn-outline'"
                 @click="usb.mode = m.value"
               >
                 <span class="font-bold text-xs">{{ m.name }}</span>
-                <span class="text-[9px] opacity-70">{{ m.desc }}</span>
+                <span class="text-[10px] opacity-75 mt-0.5">{{ m.desc }}</span>
               </button>
             </div>
             <button
@@ -1420,24 +1522,24 @@ onMounted(() => {
               </button>
             </div>
             <div class="grid grid-cols-3 gap-3 text-center text-xs">
-              <div class="bg-base-200 p-3 rounded-xl">
+              <div class="bg-base-200/80 p-3 rounded-xl">
                 <span class="opacity-60 text-[10px] block">当前协议</span>
                 <span class="font-bold text-primary text-sm mt-1 block">{{ usb.current.name }}</span>
               </div>
-              <div class="bg-base-200 p-3 rounded-xl">
+              <div class="bg-base-200/80 p-3 rounded-xl">
                 <span class="opacity-60 text-[10px] block">数值代号</span>
-                <span class="font-bold text-sm mt-1 block font-mono">{{ usb.current.num }}</span>
+                <span class="font-bold text-sm mt-1 block font-mono num-tabular">{{ usb.current.num }}</span>
               </div>
-              <div class="bg-base-200 p-3 rounded-xl">
+              <div class="bg-base-200/80 p-3 rounded-xl">
                 <span class="opacity-60 text-[10px] block">更新时间</span>
-                <span class="font-bold text-sm mt-1 block font-mono">{{ usb.current.updated }}</span>
+                <span class="font-bold text-sm mt-1 block font-mono num-tabular">{{ usb.current.updated }}</span>
               </div>
             </div>
           </div>
         </div>
 
         <!-- ===================== 5. Logs ===================== -->
-        <div v-show="ui.currentTab === 'logs'" class="space-y-6">
+        <div v-show="ui.currentTab === 'logs'" class="tab-panel space-y-6">
           <div :class="cardVariants()" class="p-4 space-y-3">
             <div class="flex justify-between items-center border-b border-base-300 pb-2">
               <span class="font-bold text-xs uppercase text-primary">系统内存环形日志</span>
@@ -1468,7 +1570,13 @@ onMounted(() => {
     <!-- 复制提示气泡 -->
     <div v-if="ui.copyToast.show" class="toast toast-bottom toast-center z-50">
       <div :class="ui.copyToast.ok ? 'alert-success' : 'alert-error'"
-        class="alert py-2 px-4 shadow text-xs font-semibold">
+        class="alert py-2 px-4 shadow-lg rounded-xl text-xs font-semibold flex items-center gap-2">
+        <svg v-if="ui.copyToast.ok" aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+        </svg>
+        <svg v-else aria-hidden="true" class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+        </svg>
         <span v-if="ui.copyToast.ok">已复制: {{ ui.copyToast.text }}</span>
         <span v-else>{{ ui.copyToast.text }}</span>
       </div>

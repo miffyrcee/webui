@@ -194,6 +194,7 @@ test('normalizeDeviceProfile 与 filterUsbModes 适配 RM502Q-AE 能力', () => 
 test('normalizeDeviceProfile 缺省值兜底', () => {
   const fallback = normalizeDeviceProfile(null);
   assert.equal(fallback.badge, '5G MODEM');
+  assert.equal(fallback.has_eth_driver, false);
   assert.ok(fallback.nr_bands.includes('78'));
   assert.ok(fallback.lte_bands.includes('3'));
 });

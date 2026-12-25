@@ -15,6 +15,7 @@ import { sha256 } from './sha256.js';
 
 const username = ref('admin');
 const password = ref('');
+const showPassword = ref(false);
 const errorText = ref('');
 const submitting = ref(false);
 const isDark = ref(true);
@@ -47,7 +48,10 @@ async function submit() {
     const nonceResp = await fetch('/api/get_nonce');
     if (!nonceResp.ok) throw new Error('无法获取服务端随机数');
     const { nonce, device_badge } = await nonceResp.json();
-    if (device_badge) deviceBadge.value = device_badge;
+    if (device_badge) {
+      deviceBadge.value = device_badge;
+      document.title = `登录 - ${device_badge} 5G WebUI`;
+    }
 
     const passHash = await sha256(password.value);
     const response = await sha256(nonce + username.value.trim() + passHash);
@@ -111,35 +115,53 @@ onMounted(() => {
   <div class="argon-login-card mx-4">
 
     <!-- Brand Header -->
-    <div class="text-center mb-7">
+    <div class="text-center mb-8">
+      <div class="brand-mark mx-auto mb-3.5" style="width: 44px; height: 44px; border-radius: 14px;">
+        <svg aria-hidden="true" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
+        </svg>
+      </div>
       <div class="inline-flex items-center justify-center gap-2 mb-1.5">
         <span class="text-[26px] font-black tracking-wider bg-gradient-to-r from-indigo-500 to-purple-500 bg-clip-text text-transparent">Argon</span>
-        <span class="text-[10px] font-bold tracking-wider px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-400">{{ deviceBadge }}</span>
+        <span class="text-[10px] font-bold tracking-wider px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-400">{{ deviceBadge }}</span>
       </div>
-      <p class="text-[11px] font-semibold tracking-[1.5px] uppercase text-slate-400 dark:text-slate-400 m-0">5G NR CELLULAR CONTROL CENTER</p>
+      <p class="text-[11px] font-semibold tracking-[1.6px] uppercase text-slate-400 m-0">5G NR CELLULAR CONTROL CENTER</p>
     </div>
 
     <!-- 登录表单 -->
-    <form @submit.prevent="submit" class="space-y-5">
+    <form @submit.prevent="submit" class="space-y-4">
       <div>
-        <label for="username" class="block text-[11px] font-semibold tracking-wider uppercase text-slate-300 dark:text-slate-400 mb-1.5">用户名</label>
-        <input id="username" v-model="username" type="text" required placeholder="请输入用户名"
+        <label for="username" class="block text-[11px] font-semibold tracking-wider uppercase text-slate-300 mb-1.5">用户名</label>
+        <input id="username" v-model="username" type="text" autocomplete="username" required placeholder="请输入用户名"
           class="w-full box-border bg-[#1a202c] border border-[#2d3748] text-white rounded-xl px-3.5 py-3 text-[14px] outline-none transition-all duration-200 placeholder:text-[#525f7f] focus:border-indigo-500 focus:bg-[#20293a] focus:ring-2 focus:ring-indigo-500/20" />
       </div>
 
       <div>
-        <label for="password" class="block text-[11px] font-semibold tracking-wider uppercase text-slate-300 dark:text-slate-400 mb-1.5">密码</label>
-        <input id="password" v-model="password" type="password" required placeholder="••••••••"
-          class="w-full box-border bg-[#1a202c] border border-[#2d3748] text-white rounded-xl px-3.5 py-3 text-[14px] outline-none transition-all duration-200 placeholder:text-[#525f7f] focus:border-indigo-500 focus:bg-[#20293a] focus:ring-2 focus:ring-indigo-500/20" />
+        <label for="password" class="block text-[11px] font-semibold tracking-wider uppercase text-slate-300 mb-1.5">密码</label>
+        <div class="relative">
+          <input id="password" v-model="password" :type="showPassword ? 'text' : 'password'" autocomplete="current-password" required placeholder="••••••••"
+            class="w-full box-border bg-[#1a202c] border border-[#2d3748] text-white rounded-xl pl-3.5 pr-11 py-3 text-[14px] outline-none transition-all duration-200 placeholder:text-[#525f7f] focus:border-indigo-500 focus:bg-[#20293a] focus:ring-2 focus:ring-indigo-500/20" />
+          <button type="button" :title="showPassword ? '隐藏密码' : '显示密码'" :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+            @click="showPassword = !showPassword"
+            class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-indigo-400 transition-colors cursor-pointer bg-transparent border-none">
+            <svg v-if="!showPassword" aria-hidden="true" class="w-4 h-4 block" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+            </svg>
+            <svg v-else aria-hidden="true" class="w-4 h-4 block" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21" />
+            </svg>
+          </button>
+        </div>
       </div>
 
       <!-- 错误提示 -->
       <div v-show="errorText"
-        class="text-center text-[12px] py-2.5 px-3 rounded-lg bg-red-500/15 border border-red-500/30 text-red-400">{{ errorText }}</div>
+        class="text-center text-[12px] py-2.5 px-3 rounded-xl bg-red-500/15 border border-red-500/30 text-red-400">{{ errorText }}</div>
 
       <!-- 登录按钮 -->
       <button type="submit" :disabled="submitting"
-        class="w-full h-[46px] bg-gradient-to-r from-indigo-600 to-purple-600 border-none rounded-xl text-white text-[14px] font-bold tracking-[2px] cursor-pointer shadow-lg shadow-indigo-600/35 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl hover:shadow-indigo-600/50 active:translate-y-0 disabled:opacity-60 disabled:cursor-not-allowed mt-1">
+        class="w-full h-[46px] bg-gradient-to-r from-indigo-600 to-purple-600 border-none rounded-xl text-white text-[14px] font-bold tracking-[2px] cursor-pointer shadow-lg shadow-indigo-600/35 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl hover:shadow-indigo-600/50 active:translate-y-0 disabled:opacity-60 disabled:cursor-not-allowed mt-2">
         {{ submitting ? '正在验证...' : '解 锁 进 入' }}
       </button>
     </form>

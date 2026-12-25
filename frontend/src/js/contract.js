@@ -310,7 +310,7 @@ export function normalizeDeviceProfile(raw) {
     badge: typeof src.badge === 'string' && src.badge ? src.badge : '5G MODEM',
     nr_bands: nrBands,
     lte_bands: lteBands,
-    has_eth_driver: typeof src.has_eth_driver === 'boolean' ? src.has_eth_driver : true,
+    has_eth_driver: typeof src.has_eth_driver === 'boolean' ? src.has_eth_driver : false,
     dual_sim: typeof src.dual_sim === 'boolean' ? src.dual_sim : true,
     supported_usb_modes: supportedUsbModes,
   };

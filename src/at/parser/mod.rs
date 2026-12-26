@@ -62,9 +62,13 @@ pub enum ParsedLine {
 
 /// 将移远 5G NR 频宽索引代码转换为实际 MHz 数
 
+mod mt5700;
 mod radio;
 mod status;
 
+pub use self::mt5700::{
+    parse_chiptemp, parse_dsflowqry, parse_hcsq, parse_monsc, parse_mt5700_iccid, parse_ndisstatqry,
+};
 pub use self::radio::{parse_qcainfo, parse_qeng, parse_qeng_neighbour};
 pub use self::status::{
     parse_cgpaddr, parse_cops_scan, parse_net_status, parse_qtemp_temperature, parse_signal_quality,

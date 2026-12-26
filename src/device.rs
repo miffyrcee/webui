@@ -1,7 +1,14 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceVendor {
+    Quectel,
+    Mt5700,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceId {
     Rm520n,
     Rm502q,
+    Mt5700,
     Generic,
 }
 
@@ -10,6 +17,7 @@ impl DeviceId {
         match self {
             DeviceId::Rm520n => "rm520n",
             DeviceId::Rm502q => "rm502q",
+            DeviceId::Mt5700 => "mt5700",
             DeviceId::Generic => "generic",
         }
     }
@@ -18,8 +26,9 @@ impl DeviceId {
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceProfile {
     pub id: DeviceId,
+    pub vendor: DeviceVendor,
     pub name: &'static str,
-    /// 前端徽章简短标识（如 "RM520N" / "RM502Q-AE" / "5G MODEM"）
+    /// 前端徽章简短标识（如 "RM520N" / "RM502Q-AE" / "MT5700M" / "5G MODEM"）
     pub badge: &'static str,
     pub cgmm_prefixes: &'static [&'static str],
     pub default_nr_bands: &'static str,
@@ -28,9 +37,9 @@ pub struct DeviceProfile {
     /// 4G 锁小区子命令名：RM502Q-AE / RM520N 均为 "common/4g"（执行失败时再回退 "common/lte"）
     pub lte_cell_lock_mode: &'static str,
     pub has_eth_driver: bool,
-    /// 是否支持双 SIM 卡槽切换（RM502Q-AE 硬件仅支持单卡槽）
+    /// 是否支持双 SIM 卡槽切换（RM502Q-AE / MT5700M 硬件仅支持单卡槽）
     pub dual_sim: bool,
-    /// 该模组支持的 AT+QCFG="usbnet" 数值列表
+    /// 该模组支持的 AT+QCFG="usbnet" 数值列表（MT5700M 为空，不走 Quectel QCFG）
     pub supported_usb_modes: &'static [u8],
 }
 
@@ -40,6 +49,10 @@ impl DeviceProfile {
         self.cgmm_prefixes
             .iter()
             .any(|prefix| clean.contains(&prefix.to_uppercase()))
+    }
+
+    pub fn is_mt5700(&self) -> bool {
+        self.vendor == DeviceVendor::Mt5700
     }
 
     /// 根据 NR 频段号推导 5G 小区锁定的子载波间隔 (SCS, kHz)。
@@ -85,6 +98,7 @@ impl DeviceProfile {
 /// RM520N / RG520N 系列 (高通 SDX62, 3GPP Rel-16)
 pub static PROFILE_RM520N: DeviceProfile = DeviceProfile {
     id: DeviceId::Rm520n,
+    vendor: DeviceVendor::Quectel,
     name: "RM520N / RG520N Series",
     badge: "RM520N",
     cgmm_prefixes: &["RM520N", "RG520N"],
@@ -100,6 +114,7 @@ pub static PROFILE_RM520N: DeviceProfile = DeviceProfile {
 /// RM502Q-AE / RM502Q 系列 (高通 SDX55, 3GPP Rel-15)
 pub static PROFILE_RM502Q: DeviceProfile = DeviceProfile {
     id: DeviceId::Rm502q,
+    vendor: DeviceVendor::Quectel,
     name: "RM502Q-AE",
     badge: "RM502Q-AE",
     cgmm_prefixes: &["RM502Q", "RG502Q"],
@@ -112,9 +127,26 @@ pub static PROFILE_RM502Q: DeviceProfile = DeviceProfile {
     supported_usb_modes: &[0, 1, 2, 3],
 };
 
+/// TD Tech 鼎桥 MT5700 / MT5700M-CN / Huawei MH5000 系列 (巴龙平台, AT^ 指令集)
+pub static PROFILE_MT5700: DeviceProfile = DeviceProfile {
+    id: DeviceId::Mt5700,
+    vendor: DeviceVendor::Mt5700,
+    name: "MT5700M / MH5000 Series",
+    badge: "MT5700M",
+    cgmm_prefixes: &["MT5700", "MH5000"],
+    default_nr_bands: "1:3:5:8:28:38:41:77:78:79",
+    default_lte_bands: "1:3:5:8:34:38:39:40:41",
+    nr_cell_lock_scs_threshold: 28,
+    lte_cell_lock_mode: "common/4g",
+    has_eth_driver: false,
+    dual_sim: false,
+    supported_usb_modes: &[],
+};
+
 /// 通用/降级 Quectel Profile (未知模组时使用)
 pub static PROFILE_GENERIC: DeviceProfile = DeviceProfile {
     id: DeviceId::Generic,
+    vendor: DeviceVendor::Quectel,
     name: "Generic Quectel Module",
     badge: "5G MODEM",
     cgmm_prefixes: &[],
@@ -132,6 +164,7 @@ pub static PROFILE_GENERIC: DeviceProfile = DeviceProfile {
 pub static ALL_PROFILES: &[&'static DeviceProfile] = &[
     &PROFILE_RM520N,
     &PROFILE_RM502Q,
+    &PROFILE_MT5700,
 ];
 
 /// 根据 AT+CGMM / AT+CGMR 返回值查找匹配的 DeviceProfile
@@ -219,5 +252,19 @@ mod tests {
         assert_eq!(json["dual_sim"], false);
         assert!(json["nr_bands"].as_array().unwrap().iter().any(|v| v == "78"));
         assert!(json["lte_bands"].as_array().unwrap().iter().any(|v| v == "46"));
+    }
+
+    #[test]
+    fn test_profile_matching_mt5700() {
+        let p = lookup_profile("MT5700M-CN");
+        assert_eq!(p.id, DeviceId::Mt5700);
+        assert!(p.is_mt5700());
+        assert_eq!(p.badge, "MT5700M");
+        assert!(!p.has_eth_driver);
+        assert!(!p.dual_sim);
+        assert!(p.supported_usb_modes.is_empty());
+
+        let p2 = lookup_profile("MH5000-82M");
+        assert_eq!(p2.id, DeviceId::Mt5700);
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use quectel_webui::{
     actor::hardware_task,
-    atcmd::{ATCMD_SUBCOMMAND, run_cli},
+    atcmd::{ATCMD_SUBCOMMAND, detect_serial_ports, run_cli, serial_port_accessible},
     backend::{HardwareBackend, MockBackend, RealBackend},
     config::AppConfig,
     logger::{init_log_worker, log_worker_task, push_log},
@@ -17,6 +17,17 @@ fn main() -> anyhow::Result<()> {
     // 优先拦截内置 `atcmd` 子命令，避免启动 Tokio 运行时与 TLS 初始化开销
     if args.first().and_then(|a| a.to_str()) == Some(ATCMD_SUBCOMMAND) {
         std::process::exit(run_cli(args.into_iter().skip(1)));
+    }
+    if args.first().and_then(|a| a.to_str()) == Some("ports") {
+        let ports = detect_serial_ports();
+        if ports.is_empty() {
+            println!("未检测到可用串口设备");
+        } else {
+            for p in ports {
+                println!("{}", p);
+            }
+        }
+        return Ok(());
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -36,8 +47,8 @@ async fn run_server() -> anyhow::Result<()> {
 
     let config = AppConfig::from_env();
 
-    // 根据串口设备是否存在选择后端（需在 AppState 前完成模组检测，便于向前端下发能力 Profile）
-    let backend: Arc<dyn HardwareBackend> = if std::path::Path::new(&config.serial_path).exists() {
+    // 根据串口设备是否存在/可访问选择后端（Windows COM 口需用 serial_port_accessible 检测）
+    let backend: Arc<dyn HardwareBackend> = if serial_port_accessible(&config.serial_path) {
         Arc::new(RealBackend::new(config.serial_path.clone()).await)
     } else {
         push_log("WARN", "System", "未检测到串口设备，已自动开启模拟测试模式 (MockBackend)");

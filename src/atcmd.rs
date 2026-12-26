@@ -14,6 +14,131 @@ use clap::Parser;
 /// 子进程调用模式使用的子命令名
 pub const ATCMD_SUBCOMMAND: &str = "atcmd";
 
+/// 默认串口路径（Linux 使用 `/dev/smd11`，Windows 使用 `COM3`）
+#[cfg(windows)]
+pub const DEFAULT_DEVICE_PATH: &str = "COM3";
+#[cfg(not(windows))]
+pub const DEFAULT_DEVICE_PATH: &str = "/dev/smd11";
+
+/// 判断字符串是否为 Windows COM 端口标识（如 `COM3`、`com12`、`\\.\COM10`）
+pub fn is_windows_com_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    let rest = trimmed
+        .strip_prefix(r"\\.\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\"))
+        .unwrap_or(trimmed);
+    let Some(digits) = rest
+        .strip_prefix("COM")
+        .or_else(|| rest.strip_prefix("com"))
+        .or_else(|| {
+            if rest.len() > 3 && rest[..3].eq_ignore_ascii_case("COM") {
+                Some(&rest[3..])
+            } else {
+                None
+            }
+        })
+    else {
+        return false;
+    };
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 将 Windows 裸 COM 端口名（如 `COM12`）规范化为 Win32 设备命名空间路径 `\\.\COM12`。
+/// COM10 及以上在 Windows CreateFile / OpenOptions 中必须带 `\\.\` 前缀；COM1~COM9 同样兼容。
+pub fn normalize_windows_com_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.starts_with(r"\\.\") || trimmed.starts_with(r"\\?\") {
+        return trimmed.to_string();
+    }
+    if is_windows_com_path(trimmed) {
+        return format!(r"\\.\{}", trimmed.to_ascii_uppercase());
+    }
+    trimmed.to_string()
+}
+
+/// 返回当前平台实际用于 `OpenOptions::open` 的串口路径
+pub fn open_serial_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        normalize_windows_com_path(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.trim().to_string()
+    }
+}
+
+/// 检测串口设备是否存在且可访问。
+/// Windows 上 `Path::exists("COM3")` 行为不可靠，因此对 COM 口直接尝试打开再立即关闭。
+pub fn serial_port_accessible(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        if is_windows_com_path(path) {
+            return OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(open_serial_path(path))
+                .is_ok();
+        }
+    }
+    std::path::Path::new(path).exists()
+}
+
+/// 解析 `reg query HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` 输出中的 COM 口列表
+pub fn parse_windows_serialcomm_output(output: &str) -> Vec<String> {
+    let mut ports = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(port) = trimmed.split_whitespace().last() {
+            if is_windows_com_path(port) {
+                let normalized = port.to_ascii_uppercase();
+                if !ports.contains(&normalized) {
+                    ports.push(normalized);
+                }
+            }
+        }
+    }
+    ports.sort_by_key(|p| p.trim_start_matches("COM").parse::<u32>().unwrap_or(u32::MAX));
+    ports
+}
+
+/// 枚举当前主机上可用的 USB / 串口设备（零额外依赖）
+pub fn detect_serial_ports() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        if let Ok(output) = std::process::Command::new("reg")
+            .args(["query", r"HKLM\HARDWARE\DEVICEMAP\SERIALCOMM"])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                return parse_windows_serialcomm_output(&text);
+            }
+        }
+        Vec::new()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut ports = Vec::new();
+        for candidate in ["/dev/smd11", "/dev/smd7"] {
+            if std::path::Path::new(candidate).exists() {
+                ports.push(candidate.to_string());
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/dev") {
+            let mut usb: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| name.starts_with("ttyUSB") || name.starts_with("ttyACM"))
+                .map(|name| format!("/dev/{}", name))
+                .collect();
+            usb.sort();
+            ports.extend(usb);
+        }
+        ports
+    }
+}
+
 // 终止符列表（纯 ASCII，支持字节切片零分配匹配）
 const EXACT_TERMINATORS: &[&[u8]] = &[
     b"BUSY",
@@ -56,7 +181,7 @@ fn line_is_terminator(line: &[u8]) -> bool {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "quectel-webui atcmd", about = "AT command helper for Quectel modem")]
+#[command(name = "quectel-webui atcmd", about = "AT command helper for Quectel/MT5700 modems")]
 struct Cli {
     /// AT command to send to the modem
     at_command: String,
@@ -69,8 +194,8 @@ struct Cli {
     #[arg(long = "hex-body")]
     hex_body: Option<String>,
 
-    /// SMD device path
-    #[arg(short = 'p', long = "path", default_value = "/dev/smd11")]
+    /// Serial / SMD device path (e.g. /dev/smd11, /dev/ttyUSB2, COM3, \\.\COM10)
+    #[arg(short = 'p', long = "path", default_value = DEFAULT_DEVICE_PATH)]
     device_path: String,
 }
 
@@ -92,6 +217,8 @@ where
         }
     };
 
+    let target_path = open_serial_path(&cli.device_path);
+
     // Qualcomm SMD 字符设备不支持 O_NONBLOCK 标志。
     // 尝试以非阻塞模式打开会导致 read() 行为不可控，无法通过 WouldBlock 实现非阻塞轮询。
     // 因此 SMD 阻塞读必须用其他方案解决，例如：专用线程 + channel 封装，
@@ -100,11 +227,11 @@ where
     let mut file = match OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&cli.device_path)
+        .open(&target_path)
     {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("open({}) failed: {}", cli.device_path, e);
+            eprintln!("open({}) failed: {}", target_path, e);
             return 1;
         }
     };
@@ -334,5 +461,34 @@ mod tests {
         let mut modem = SimulatedModem::new(b"\r\n> \r\nOK\r\n");
         run_io(&mut modem, None, Some("4F60597D")).unwrap();
         assert_eq!(modem.written, b"\x4F\x60\x59\x7D\x1A");
+    }
+
+    // ─── Windows COM 端口兼容测试 ───
+
+    #[test]
+    fn test_windows_com_path_helpers() {
+        assert!(is_windows_com_path("COM3"));
+        assert!(is_windows_com_path("com12"));
+        assert!(is_windows_com_path(r"\\.\COM10"));
+        assert!(!is_windows_com_path("/dev/smd11"));
+        assert!(!is_windows_com_path("COM"));
+        assert!(!is_windows_com_path("COMABC"));
+
+        assert_eq!(normalize_windows_com_path("com3"), r"\\.\COM3");
+        assert_eq!(normalize_windows_com_path("COM12"), r"\\.\COM12");
+        assert_eq!(normalize_windows_com_path(r"\\.\COM10"), r"\\.\COM10");
+        assert_eq!(normalize_windows_com_path("/dev/ttyUSB2"), "/dev/ttyUSB2");
+    }
+
+    #[test]
+    fn test_parse_windows_serialcomm_output() {
+        let sample = "\r\nHKEY_LOCAL_MACHINE\\HARDWARE\\DEVICEMAP\\SERIALCOMM\r\n\
+                      \\Device\\USBSER000    REG_SZ    COM12\r\n\
+                      \\Device\\QCUSB_COM3_1    REG_SZ    COM3\r\n\
+                      \\Device\\QCUSB_COM5_2    REG_SZ    COM5\r\n";
+        assert_eq!(
+            parse_windows_serialcomm_output(sample),
+            vec!["COM3", "COM5", "COM12"]
+        );
     }
 }

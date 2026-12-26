@@ -8,8 +8,10 @@ use crate::at::{
     builder::{encode_ucs2_hex, sanitize_at_param, sanitize_sms_body, sms_hex_body_if_needed},
     format_bytes,
     parser::{
-        ParsedLine, is_valid_data_apn, parse_cgpaddr, parse_cops_scan, parse_net_status,
-        parse_qcainfo, parse_qeng, parse_qtemp_temperature, parse_signal_quality, parse_single_line,
+        ParsedLine, is_valid_data_apn, parse_cgpaddr, parse_chiptemp, parse_cops_scan,
+        parse_dsflowqry, parse_hcsq, parse_monsc, parse_mt5700_iccid, parse_ndisstatqry,
+        parse_net_status, parse_qcainfo, parse_qeng, parse_qtemp_temperature, parse_signal_quality,
+        parse_single_line,
     },
 };
 use crate::backend::process::{
@@ -36,8 +38,8 @@ impl RealBackend {
             serial_path,
             profile: &device::PROFILE_GENERIC,
         };
-        // 必须使用 std::path 再次检查，因为 main() 中构造前可能路径已不存在
-        if std::path::Path::new(&backend.serial_path).exists() {
+        // 必须再次检查设备可访问性（兼容 Windows COM 口与 Linux SMD/TTY 设备）
+        if crate::atcmd::serial_port_accessible(&backend.serial_path) {
             // 直接用完整 AT+CGMM 响应匹配，避免串口残留启动 URC（RDY / +QIND）抢占首行导致误降级
             if let Ok(raw_cgmm) = send_at_command_inner(&backend.serial_path, "AT+CGMM").await {
                 let detected = device::lookup_profile(&raw_cgmm);
@@ -134,23 +136,42 @@ impl HardwareBackend for RealBackend {
     }
 
     async fn set_network_mode_pref(&self, mode: &str) -> Result<String, String> {
-        let at_mode = match mode {
-            "nr5g" => "AT+QNWPREFCFG=\"mode_pref\",NR5G",
-            "lte" => "AT+QNWPREFCFG=\"mode_pref\",LTE",
-            "nr5g_lte" => "AT+QNWPREFCFG=\"mode_pref\",LTE:NR5G",
-            "wcdma" => "AT+QNWPREFCFG=\"mode_pref\",WCDMA",
-            "auto" => "AT+QNWPREFCFG=\"mode_pref\",AUTO",
-            "disable_sa" => "AT+QNWPREFCFG=\"nr5g_disable_mode\",1",
-            "disable_nsa" => "AT+QNWPREFCFG=\"nr5g_disable_mode\",2",
-            "enable_all_5g" => "AT+QNWPREFCFG=\"nr5g_disable_mode\",0",
-            _ => return Err(format!("不支持的网络模式参数: {}", mode)),
+        let at_mode = if self.profile.is_mt5700() {
+            match mode {
+                "nr5g" => "AT^SYSCFGEX=\"08\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
+                "lte" => "AT^SYSCFGEX=\"03\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
+                "nr5g_lte" => "AT^SYSCFGEX=\"0803\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
+                "wcdma" => "AT^SYSCFGEX=\"02\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
+                "auto" => "AT^SYSCFGEX=\"00\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
+                "disable_sa" | "disable_nsa" | "enable_all_5g" => {
+                    return Err("MT5700M 请使用 5G/4G 选网模式，不支持 Quectel nr5g_disable_mode 指令".to_string());
+                }
+                _ => return Err(format!("不支持的网络模式参数: {}", mode)),
+            }
+        } else {
+            match mode {
+                "nr5g" => "AT+QNWPREFCFG=\"mode_pref\",NR5G",
+                "lte" => "AT+QNWPREFCFG=\"mode_pref\",LTE",
+                "nr5g_lte" => "AT+QNWPREFCFG=\"mode_pref\",LTE:NR5G",
+                "wcdma" => "AT+QNWPREFCFG=\"mode_pref\",WCDMA",
+                "auto" => "AT+QNWPREFCFG=\"mode_pref\",AUTO",
+                "disable_sa" => "AT+QNWPREFCFG=\"nr5g_disable_mode\",1",
+                "disable_nsa" => "AT+QNWPREFCFG=\"nr5g_disable_mode\",2",
+                "enable_all_5g" => "AT+QNWPREFCFG=\"nr5g_disable_mode\",0",
+                _ => return Err(format!("不支持的网络模式参数: {}", mode)),
+            }
         };
         send_at_command_inner(&self.serial_path, at_mode).await
     }
 
     async fn set_data_session(&self, connect: bool) -> Result<String, String> {
         let action_val = if connect { "1" } else { "0" };
-        send_at_command_inner(&self.serial_path, &format!("AT+CGACT={},1", action_val)).await?;
+        let cmd = if self.profile.is_mt5700() {
+            format!("AT^NDISDUP=1,{}", action_val)
+        } else {
+            format!("AT+CGACT={},1", action_val)
+        };
+        send_at_command_inner(&self.serial_path, &cmd).await?;
         Ok(if connect {
             "拨号连接指令已下发"
         } else {
@@ -306,15 +327,23 @@ impl HardwareBackend for RealBackend {
                 _ => None,
             })
             .unwrap_or_default();
-        // 部分固件直接返回裸数字 ICCID（无 +QCCID: 前缀），需 Other 兜底
-        let iccid = send_at_get_line(&self.serial_path, "AT+QCCID")
-            .await
-            .and_then(|r| match parse_single_line(&r) {
-                Some(ParsedLine::Qccid(iccid)) => Some(iccid),
-                Some(ParsedLine::Other(val)) => Some(val.trim().to_string()),
-                _ => None,
-            })
-            .unwrap_or_else(|| "Unknown".to_string());
+        let iccid = if self.profile.is_mt5700() {
+            send_at_command_inner(&self.serial_path, "AT^ICCID?")
+                .await
+                .ok()
+                .and_then(|r| parse_mt5700_iccid(&r))
+                .unwrap_or_else(|| "Unknown".to_string())
+        } else {
+            // 部分固件直接返回裸数字 ICCID（无 +QCCID: 前缀），需 Other 兜底
+            send_at_get_line(&self.serial_path, "AT+QCCID")
+                .await
+                .and_then(|r| match parse_single_line(&r) {
+                    Some(ParsedLine::Qccid(iccid)) => Some(iccid),
+                    Some(ParsedLine::Other(val)) => Some(val.trim().to_string()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "Unknown".to_string())
+        };
         let phone = send_at_get_line(&self.serial_path, "AT+CNUM")
             .await
             .and_then(|r| match parse_single_line(&r) {
@@ -330,15 +359,30 @@ impl HardwareBackend for RealBackend {
             .await
             .map(|r| parse_signal_quality(&r))
             .unwrap_or_else(|| "Unknown".to_string());
-        // AT+QTEMP 返回多行传感器列表，必须用完整响应（send_at_get_line 只取首行，
-        // 而 cpuss/mdmss 通常不在首行，会导致温度恒为 "-- °C"）
-        let temperature = send_at_command_inner(&self.serial_path, "AT+QTEMP")
-            .await
-            .ok()
-            .and_then(|r| parse_qtemp_temperature(&r))
-            .unwrap_or_else(|| "-- °C".to_string());
+        let temperature = if self.profile.is_mt5700() {
+            send_at_command_inner(&self.serial_path, "AT^CHIPTEMP?")
+                .await
+                .ok()
+                .and_then(|r| parse_chiptemp(&r))
+                .unwrap_or_else(|| "-- °C".to_string())
+        } else {
+            // AT+QTEMP 返回多行传感器列表，必须用完整响应（send_at_get_line 只取首行，
+            // 而 cpuss/mdmss 通常不在首行，会导致温度恒为 "-- °C"）
+            send_at_command_inner(&self.serial_path, "AT+QTEMP")
+                .await
+                .ok()
+                .and_then(|r| parse_qtemp_temperature(&r))
+                .unwrap_or_else(|| "-- °C".to_string())
+        };
 
-        let bands = query_device_bands(&self.serial_path).await;
+        let bands = if self.profile.is_mt5700() {
+            format!(
+                "NR: {} / LTE: {}",
+                self.profile.default_nr_bands, self.profile.default_lte_bands
+            )
+        } else {
+            query_device_bands(&self.serial_path).await
+        };
 
         DeviceInfoData {
             manufacturer: mfr,
@@ -373,6 +417,9 @@ impl HardwareBackend for RealBackend {
     }
 
     async fn set_band_lock(&self, is_nr5g: bool, bands: &str) -> Result<String, String> {
+        if self.profile.is_mt5700() {
+            return Err("MT5700M 暂不支持 Quectel AT+QNWPREFCFG 锁频段指令".to_string());
+        }
         let sanitized = sanitize_at_param(bands);
         let is_reset_all = sanitized.is_empty() || sanitized.eq_ignore_ascii_case("all");
 
@@ -459,6 +506,9 @@ impl HardwareBackend for RealBackend {
         band: Option<u32>,
         enable: bool,
     ) -> Result<String, String> {
+        if self.profile.is_mt5700() {
+            return Err("MT5700M 暂不支持 Quectel AT+QNWLOCK 锁小区指令".to_string());
+        }
         let (primary_cmd, fallback_cmd) =
             build_cell_lock_commands(self.profile, tech, pci, earfcn, band, enable)?;
         match send_at_command_inner(&self.serial_path, &primary_cmd).await {
@@ -503,14 +553,6 @@ impl HardwareBackend for RealBackend {
         if let Ok(cgpaddr_resp) = send_at_command_inner(&self.serial_path, "AT+CGPADDR").await {
             parse_cgpaddr(&cgpaddr_resp, &mut telemetry);
         }
-        if let Ok(qeng_resp) =
-            send_at_command_inner(&self.serial_path, "AT+QENG=\"servingcell\"").await
-        {
-            parse_qeng(&qeng_resp, &mut telemetry);
-        }
-        if let Ok(qcainfo_resp) = send_at_command_inner(&self.serial_path, "AT+QCAINFO").await {
-            parse_qcainfo(&qcainfo_resp, &mut telemetry);
-        }
         if let Ok(cpin_resp) = send_at_command_inner(&self.serial_path, "AT+CPIN?").await {
             if let Some(status) = cpin_resp.lines().find_map(|l| match parse_single_line(l) {
                 Some(ParsedLine::Cpin(cpin)) if !cpin.status.is_empty() => Some(cpin.status),
@@ -518,6 +560,38 @@ impl HardwareBackend for RealBackend {
             }) {
                 telemetry.sim_status = Some(status);
             }
+        }
+
+        if self.profile.is_mt5700() {
+            if let Ok(monsc_resp) = send_at_command_inner(&self.serial_path, "AT^MONSC").await {
+                parse_monsc(&monsc_resp, &mut telemetry);
+            }
+            if let Ok(hcsq_resp) = send_at_command_inner(&self.serial_path, "AT^HCSQ?").await {
+                parse_hcsq(&hcsq_resp, &mut telemetry);
+            }
+            if let Ok(temp_resp) = send_at_command_inner(&self.serial_path, "AT^CHIPTEMP?").await {
+                telemetry.temperature = parse_chiptemp(&temp_resp);
+            }
+            if let Ok(ndis_resp) = send_at_command_inner(&self.serial_path, "AT^NDISSTATQRY?").await {
+                if let Some(connected) = parse_ndisstatqry(&ndis_resp) {
+                    telemetry.internet_connection = Some(
+                        if connected { "Connected" } else { "Disconnected" }.to_string(),
+                    );
+                }
+            }
+            if let Ok(flow_resp) = send_at_command_inner(&self.serial_path, "AT^DSFLOWQRY").await {
+                telemetry.traffic_stats = parse_dsflowqry(&flow_resp);
+            }
+            return telemetry;
+        }
+
+        if let Ok(qeng_resp) =
+            send_at_command_inner(&self.serial_path, "AT+QENG=\"servingcell\"").await
+        {
+            parse_qeng(&qeng_resp, &mut telemetry);
+        }
+        if let Ok(qcainfo_resp) = send_at_command_inner(&self.serial_path, "AT+QCAINFO").await {
+            parse_qcainfo(&qcainfo_resp, &mut telemetry);
         }
         if let Ok(qtemp_resp) = send_at_command_inner(&self.serial_path, "AT+QTEMP").await {
             if let Some(temp) = parse_qtemp_temperature(&qtemp_resp) {
@@ -639,6 +713,14 @@ impl HardwareBackend for RealBackend {
     }
 
     async fn get_usb_config(&self) -> Result<serde_json::Value, String> {
+        if self.profile.is_mt5700() {
+            return Ok(serde_json::json!({
+                "usbnet_mode": 0,
+                "usbnet_name": "N/A (MT5700M 不使用 Quectel QCFG)",
+                "usbnet_supported": false,
+                "supported_modes": self.profile.supported_usb_modes
+            }));
+        }
         let usbnet_resp = send_at_command_inner(&self.serial_path, "AT+QCFG=\"usbnet\"").await;
 
         // 解析 usbnet（兼容有无冒号后空格；指令失败时 usbnet_supported = false）

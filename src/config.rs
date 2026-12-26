@@ -3,10 +3,9 @@ use std::net::SocketAddr;
 
 use sha2::{Digest, Sha256};
 
+use crate::atcmd::{DEFAULT_DEVICE_PATH, detect_serial_ports};
 use crate::auth::hash_password_sha256;
 use crate::logger::push_log;
-
-const DEFAULT_SERIAL_PORT: &str = "/dev/smd11";
 
 /// 环境变量统一加载后的运行期配置。
 #[derive(Clone, Debug)]
@@ -25,8 +24,23 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn from_env() -> Self {
-        let serial_path =
-            env::var("AT_SERIAL_PORT").unwrap_or_else(|_| DEFAULT_SERIAL_PORT.to_string());
+        let raw_serial = env::var("AT_SERIAL_PORT").unwrap_or_else(|_| DEFAULT_DEVICE_PATH.to_string());
+        let serial_path = if raw_serial.eq_ignore_ascii_case("auto") {
+            let detected = detect_serial_ports();
+            if let Some(first) = detected.first() {
+                push_log(
+                    "INFO",
+                    "System",
+                    &format!("自动探测到串口设备: {}（候选: {:?}）", first, detected),
+                );
+                first.clone()
+            } else {
+                push_log("WARN", "System", "AT_SERIAL_PORT=auto 未探测到可用串口，回退默认值");
+                DEFAULT_DEVICE_PATH.to_string()
+            }
+        } else {
+            raw_serial
+        };
         push_log(
             "INFO",
             "System",

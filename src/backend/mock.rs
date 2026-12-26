@@ -223,6 +223,7 @@ impl HardwareBackend for MockBackend {
             .as_str()
         {
             "rm502q" | "rm502q-ae" | "rm502qae" => &crate::device::PROFILE_RM502Q,
+            "mt5700" | "mt5700m" | "mt5700m-cn" | "mh5000" => &crate::device::PROFILE_MT5700,
             "generic" => &crate::device::PROFILE_GENERIC,
             _ => &crate::device::PROFILE_RM520N,
         }

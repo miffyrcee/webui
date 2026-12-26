@@ -1,10 +1,10 @@
 //! AT 命令组装与参数安全处理。
 
-/// AT 命令参数安全过滤（去除双引号、反斜杠与控制字符，防止 AT 注入）
+/// AT 命令参数安全过滤（去除双引号、反斜杠、分号与所有 ASCII 控制字符，防止 AT 注入）
 pub fn sanitize_at_param(input: &str) -> String {
     input
         .chars()
-        .filter(|&c| c != '"' && c != '\\' && c != '\r' && c != '\n')
+        .filter(|&c| !c.is_control() && c != '"' && c != '\\' && c != ';')
         .collect()
 }
 
@@ -25,10 +25,13 @@ pub fn encode_ucs2_hex(s: &str) -> String {
         })
 }
 
-/// 短信正文清理：仅移除会提前终止正文的 Ctrl+Z (0x1A)。
-/// 正文以 0x1A 结束，内部换行合法，故必须保留 `\r` / `\n`。
+/// 短信正文清理：移除会提前终止或取消 `AT+CMGS` 输入态的 Ctrl+Z (0x1A) 与 ESC (0x1B)。
+/// 正文内部换行合法，故保留 `\r` / `\n`。
 pub fn sanitize_sms_body(input: &str) -> String {
-    input.chars().filter(|&c| c != '\u{1A}').collect()
+    input
+        .chars()
+        .filter(|&c| c != '\u{1A}' && c != '\u{1B}')
+        .collect()
 }
 
 /// 判断短信正文是否包含非 GSM 7-bit 字符（如中文等需要 UCS2 编码）。
@@ -54,8 +57,14 @@ mod tests {
 
     #[test]
     fn sanitize_sms_body_strips_terminator() {
-        // 正文中的 0x1A 会导致提前发送，其后内容被当作 AT 指令执行
+        // 正文中的 0x1A / 0x1B 会提前终止或取消输入态，其后内容会被当作 AT 指令执行
         assert_eq!(sanitize_sms_body("hi\u{1A}AT+CFUN=0"), "hiAT+CFUN=0");
+        assert_eq!(sanitize_sms_body("hi\u{1B}AT+CFUN=0"), "hiAT+CFUN=0");
+    }
+
+    #[test]
+    fn sanitize_at_param_strips_injection_chars() {
+        assert_eq!(sanitize_at_param("cmnet\";AT+CFUN=0\r\n"), "cmnetAT+CFUN=0");
     }
 
     #[test]

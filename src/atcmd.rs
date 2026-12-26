@@ -27,19 +27,13 @@ pub fn is_windows_com_path(path: &str) -> bool {
         .strip_prefix(r"\\.\")
         .or_else(|| trimmed.strip_prefix(r"\\?\"))
         .unwrap_or(trimmed);
-    let Some(digits) = rest
-        .strip_prefix("COM")
-        .or_else(|| rest.strip_prefix("com"))
-        .or_else(|| {
-            if rest.len() > 3 && rest[..3].eq_ignore_ascii_case("COM") {
-                Some(&rest[3..])
-            } else {
-                None
-            }
-        })
-    else {
+    let Some(prefix) = rest.get(..3) else {
         return false;
     };
+    if !prefix.eq_ignore_ascii_case("COM") {
+        return false;
+    }
+    let digits = &rest[3..];
     !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
@@ -89,16 +83,22 @@ pub fn parse_windows_serialcomm_output(output: &str) -> Vec<String> {
     let mut ports = Vec::new();
     for line in output.lines() {
         let trimmed = line.trim();
-        if let Some(port) = trimmed.split_whitespace().last() {
-            if is_windows_com_path(port) {
-                let normalized = port.to_ascii_uppercase();
-                if !ports.contains(&normalized) {
-                    ports.push(normalized);
-                }
+        if let Some(port) = trimmed.split_whitespace().last()
+            && is_windows_com_path(port)
+        {
+            let normalized = port.to_ascii_uppercase();
+            if !ports.contains(&normalized) {
+                ports.push(normalized);
             }
         }
     }
-    ports.sort_by_key(|p| p.trim_start_matches("COM").parse::<u32>().unwrap_or(u32::MAX));
+    ports.sort_by_key(|p| {
+        p.trim_start_matches(r"\\.\")
+            .trim_start_matches(r"\\?\")
+            .trim_start_matches("COM")
+            .parse::<u32>()
+            .unwrap_or(u32::MAX)
+    });
     ports
 }
 
@@ -176,18 +176,21 @@ fn line_is_terminator(line: &[u8]) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    EXACT_TERMINATORS.iter().any(|&t| trimmed == t)
+    EXACT_TERMINATORS.contains(&trimmed)
         || PREFIX_TERMINATORS.iter().any(|&t| trimmed.starts_with(t))
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "quectel-webui atcmd", about = "AT command helper for Quectel/MT5700 modems")]
+#[command(
+    name = "quectel-webui atcmd",
+    about = "AT command helper for Quectel/MT5700 modems"
+)]
 struct Cli {
     /// AT command to send to the modem
     at_command: String,
 
     /// SMS body to write after the modem returns the '>' prompt
-    #[arg(short = 'm', long = "message")]
+    #[arg(short = 'm', long = "message", allow_hyphen_values = true)]
     sms_message: Option<String>,
 
     /// Hex-encoded raw SMS body (alternative to --message, for UCS2 etc.)
@@ -224,11 +227,7 @@ where
     // 因此 SMD 阻塞读必须用其他方案解决，例如：专用线程 + channel 封装，
     // 或 tokio::spawn_blocking + 取消机制，而不是依赖 O_NONBLOCK。
     // 参见: https://qualcomm.com/smd (Shared Memory Driver)
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&target_path)
-    {
+    let mut file = match OpenOptions::new().read(true).write(true).open(&target_path) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("open({}) failed: {}", target_path, e);
@@ -244,12 +243,23 @@ where
     }
     let _ = file.flush();
 
-    if let Err(e) = run_io(&mut file, cli.sms_message.as_deref(), cli.hex_body.as_deref()) {
+    if let Err(e) = run_io(
+        &mut file,
+        cli.sms_message.as_deref(),
+        cli.hex_body.as_deref(),
+    ) {
         eprintln!("I/O error: {}", e);
         return 1;
     }
 
     0
+}
+
+/// 写入短信正文并追加 Ctrl+Z (0x1A) 结束符
+fn write_sms_payload(device: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    device.write_all(payload)?;
+    device.write_all(&[0x1A])?;
+    device.flush()
 }
 
 /// 核心 I/O 读写循环
@@ -288,21 +298,14 @@ fn run_io(
                 line.push(b);
 
                 // 检测短信 Prompt `>`（只有 line 很短时才可能匹配）
-                if let Some(message) = sms_message {
-                    if !sms_written && line.len() <= 2 && trim_ascii(&line) == b">" {
-                        device.write_all(message.as_bytes())?;
-                        device.write_all(&[0x1A])?; // Ctrl+Z
-                        device.flush()?;
+                if !sms_written && line.len() <= 2 && trim_ascii(&line) == b">" {
+                    if let Some(message) = sms_message {
+                        write_sms_payload(device, message.as_bytes())?;
                         sms_written = true;
-                    }
-                }
-                if let Some(hex) = hex_body {
-                    if !sms_written && line.len() <= 2 && trim_ascii(&line) == b">" {
+                    } else if let Some(hex) = hex_body {
                         let bytes = hex::decode(hex)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        device.write_all(&bytes)?;
-                        device.write_all(&[0x1A])?; // Ctrl+Z
-                        device.flush()?;
+                        write_sms_payload(device, &bytes)?;
                         sms_written = true;
                     }
                 }
@@ -473,11 +476,29 @@ mod tests {
         assert!(!is_windows_com_path("/dev/smd11"));
         assert!(!is_windows_com_path("COM"));
         assert!(!is_windows_com_path("COMABC"));
+        // 非 ASCII 路径不可因字节切片边界触发 Panic
+        assert!(!is_windows_com_path("a中"));
+        assert!(!is_windows_com_path("中文COM3"));
 
         assert_eq!(normalize_windows_com_path("com3"), r"\\.\COM3");
         assert_eq!(normalize_windows_com_path("COM12"), r"\\.\COM12");
         assert_eq!(normalize_windows_com_path(r"\\.\COM10"), r"\\.\COM10");
         assert_eq!(normalize_windows_com_path("/dev/ttyUSB2"), "/dev/ttyUSB2");
+    }
+
+    #[test]
+    fn test_cli_parse_hyphen_sms_message() {
+        let cli = Cli::try_parse_from([
+            "quectel-webui atcmd",
+            "-p",
+            "/dev/smd11",
+            "--message=-100元",
+            "--",
+            "AT+CMGS=\"10086\"",
+        ])
+        .unwrap();
+        assert_eq!(cli.sms_message.as_deref(), Some("-100元"));
+        assert_eq!(cli.at_command, "AT+CMGS=\"10086\"");
     }
 
     #[test]

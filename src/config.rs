@@ -24,7 +24,8 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn from_env() -> Self {
-        let raw_serial = env::var("AT_SERIAL_PORT").unwrap_or_else(|_| DEFAULT_DEVICE_PATH.to_string());
+        let raw_serial =
+            env::var("AT_SERIAL_PORT").unwrap_or_else(|_| DEFAULT_DEVICE_PATH.to_string());
         let serial_path = if raw_serial.eq_ignore_ascii_case("auto") {
             let detected = detect_serial_ports();
             if let Some(first) = detected.first() {
@@ -35,7 +36,11 @@ impl AppConfig {
                 );
                 first.clone()
             } else {
-                push_log("WARN", "System", "AT_SERIAL_PORT=auto 未探测到可用串口，回退默认值");
+                push_log(
+                    "WARN",
+                    "System",
+                    "AT_SERIAL_PORT=auto 未探测到可用串口，回退默认值",
+                );
                 DEFAULT_DEVICE_PATH.to_string()
             }
         } else {
@@ -64,15 +69,21 @@ impl AppConfig {
             key
         });
 
-        let admin_password = env::var("WEBUI_PASSWORD").unwrap_or_else(|_| "admin123".to_string());
+        let admin_password = match env::var("WEBUI_PASSWORD") {
+            Ok(p) => p,
+            Err(_) => {
+                push_log(
+                    "WARN",
+                    "Auth",
+                    "未配置 WEBUI_PASSWORD，正在使用默认弱口令，请尽快通过环境变量修改",
+                );
+                "admin123".to_string()
+            }
+        };
         let admin_username = env::var("WEBUI_USERNAME").unwrap_or_else(|_| "admin".to_string());
         let admin_pass_sha = hash_password_sha256(&admin_password);
 
-        push_log(
-            "INFO",
-            "System",
-            "密码哈希算法: SHA256 (质询-响应)",
-        );
+        push_log("INFO", "System", "密码哈希算法: SHA256 (质询-响应)");
 
         let enable_https = env::var("ENABLE_HTTPS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

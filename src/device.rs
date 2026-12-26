@@ -4,6 +4,15 @@ pub enum DeviceVendor {
     Mt5700,
 }
 
+impl DeviceVendor {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeviceVendor::Quectel => "quectel",
+            DeviceVendor::Mt5700 => "mt5700",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceId {
     Rm520n,
@@ -80,6 +89,7 @@ impl DeviceProfile {
             .collect();
         serde_json::json!({
             "id": self.id.as_str(),
+            "vendor": self.vendor.as_str(),
             "name": self.name,
             "badge": self.badge,
             "nr_bands": nr_bands,
@@ -161,11 +171,7 @@ pub static PROFILE_GENERIC: DeviceProfile = DeviceProfile {
 };
 
 /// 包含所有已知设备的列表（查找顺序：先匹配先返回）
-pub static ALL_PROFILES: &[&'static DeviceProfile] = &[
-    &PROFILE_RM520N,
-    &PROFILE_RM502Q,
-    &PROFILE_MT5700,
-];
+pub static ALL_PROFILES: &[&DeviceProfile] = &[&PROFILE_RM520N, &PROFILE_RM502Q, &PROFILE_MT5700];
 
 /// 根据 AT+CGMM / AT+CGMR 返回值查找匹配的 DeviceProfile
 pub fn lookup_profile(cgmm_response: &str) -> &'static DeviceProfile {
@@ -250,8 +256,20 @@ mod tests {
         assert_eq!(json["badge"], "RM502Q-AE");
         assert_eq!(json["has_eth_driver"], false);
         assert_eq!(json["dual_sim"], false);
-        assert!(json["nr_bands"].as_array().unwrap().iter().any(|v| v == "78"));
-        assert!(json["lte_bands"].as_array().unwrap().iter().any(|v| v == "46"));
+        assert!(
+            json["nr_bands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "78")
+        );
+        assert!(
+            json["lte_bands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "46")
+        );
     }
 
     #[test]

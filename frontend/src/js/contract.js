@@ -300,12 +300,14 @@ export function normalizeDeviceProfile(raw) {
   const lteBands = Array.isArray(src.lte_bands) && src.lte_bands.length > 0
     ? src.lte_bands.map(String)
     : [...DEFAULT_LTE_BANDS];
-  const supportedUsbModes = Array.isArray(src.supported_usb_modes) && src.supported_usb_modes.length > 0
+  // 显式空数组 [] 表示当前模组（如 MT5700M）不支持 Quectel QCFG USB 模式，不可静默回退为 RM520N 列表
+  const supportedUsbModes = Array.isArray(src.supported_usb_modes)
     ? src.supported_usb_modes.map((m) => Number(m)).filter((m) => !Number.isNaN(m))
     : [0, 1, 2, 3, 5];
 
   return {
     id: typeof src.id === 'string' && src.id ? src.id : 'generic',
+    vendor: typeof src.vendor === 'string' && src.vendor ? src.vendor : 'quectel',
     name: typeof src.name === 'string' && src.name ? src.name : 'Quectel 5G Modem',
     badge: typeof src.badge === 'string' && src.badge ? src.badge : '5G MODEM',
     nr_bands: nrBands,
@@ -316,12 +318,12 @@ export function normalizeDeviceProfile(raw) {
   };
 }
 
-/** 按当前模组支持的 usbnet 数值列表过滤展示按钮 */
+/** 按当前模组支持的 usbnet 数值列表过滤展示按钮（传入显式空数组 [] 返回空数组） */
 export function filterUsbModes(supportedModes) {
-  const allowed = new Set(
-    Array.isArray(supportedModes) && supportedModes.length > 0
-      ? supportedModes.map(Number)
-      : [0, 1, 2, 3, 5],
-  );
-  return ALL_USB_MODES.filter((m) => allowed.has(m.value));
+  if (Array.isArray(supportedModes)) {
+    const allowed = new Set(supportedModes.map(Number));
+    return ALL_USB_MODES.filter((m) => allowed.has(m.value));
+  }
+  const fallback = new Set([0, 1, 2, 3, 5]);
+  return ALL_USB_MODES.filter((m) => fallback.has(m.value));
 }

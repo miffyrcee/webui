@@ -21,8 +21,7 @@ pub fn build_atcmd_args(
         serial_path.to_string(),
     ];
     if let Some(message) = sms_message {
-        args.push("--message".to_string());
-        args.push(message.to_string());
+        args.push(format!("--message={}", message));
     }
     if let Some(hex) = hex_body {
         args.push("--hex-body".to_string());
@@ -100,8 +99,12 @@ pub fn parse_egmr_response(raw: &str) -> Option<ImeiParseResult> {
 }
 
 pub fn at_response_has_error(raw: &str) -> bool {
-    raw.lines()
-        .any(|line| matches!(crate::at::parser::parse_single_line(line), Some(ParsedLine::Error)))
+    raw.lines().any(|line| {
+        matches!(
+            crate::at::parser::parse_single_line(line),
+            Some(ParsedLine::Error)
+        )
+    })
 }
 
 /// 判断 `exec_raw_at` 的返回值是否表示命令执行失败。
@@ -115,12 +118,14 @@ pub fn at_response_preview(raw: &str) -> &str {
     raw.lines()
         .find(|line| {
             let trimmed = line.trim();
+            let upper = trimmed.to_ascii_uppercase();
             !trimmed.is_empty()
                 && !matches!(
                     crate::at::parser::parse_single_line(trimmed),
                     Some(ParsedLine::Ok | ParsedLine::Error)
                 )
-                && !trimmed.starts_with("AT+")
+                && !upper.starts_with("AT+")
+                && !upper.starts_with("AT^")
         })
         .unwrap_or(raw)
 }
@@ -132,26 +137,58 @@ pub async fn send_at_command_inner_with_options(
     sms_message: Option<&str>,
     hex_body: Option<&str>,
 ) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+
     let start = std::time::Instant::now();
 
-    let child = spawn_atcmd(serial_path, cmd, sms_message, hex_body)?;
+    let mut child = spawn_atcmd(serial_path, cmd, sms_message, hex_body)?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
 
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => return Err(format!("atcmd子进程执行失败: {}", e)),
-        Err(_) => return Err(format!("AT命令超时({}s): {}", timeout.as_secs(), cmd)),
+    let wait_fut = async {
+        let stdout_task = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout_pipe {
+                out.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let stderr_task = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut err) = stderr_pipe {
+                err.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (status, stdout_res, stderr_res) = tokio::join!(child.wait(), stdout_task, stderr_task);
+        Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), std::io::Error>((
+            status?,
+            stdout_res?,
+            stderr_res?,
+        ))
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let (status, stdout_bytes, stderr_bytes) = match tokio::time::timeout(timeout, wait_fut).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => return Err(format!("atcmd子进程执行失败: {}", e)),
+        Err(_) => {
+            // 超时后显式终止并等待子进程退出，确保 Windows COM 口句柄被立即释放
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("AT命令超时({}s): {}", timeout.as_secs(), cmd));
+        }
+    };
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(format!(
             "atcmd子进程失败 (exit={}): {}",
-            output.status,
+            status,
             stderr.trim()
         ));
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    let raw = String::from_utf8_lossy(&stdout_bytes).into_owned();
 
     if at_response_has_error(&raw) {
         let elapsed = start.elapsed();
@@ -215,63 +252,64 @@ pub async fn send_sms_command_inner(
 
 /// 三段式回退获取运营商名称：QSPN → COPS → QENG MCC/MNC
 pub async fn fetch_network_provider(serial_path: &str) -> String {
-    if let Ok(resp) = send_at_command_inner(serial_path, "AT+QSPN").await {
-        if let Some(provider) = resp
-            .lines()
-            .find_map(|l| match crate::at::parser::parse_single_line(l) {
-                Some(ParsedLine::Qspn(qspn)) if !qspn.fnn.is_empty() && qspn.fnn != "????" => {
-                    let decoded = decode_hex_ucs2(&qspn.fnn);
-                    Some(if decoded.is_empty() { qspn.fnn } else { decoded })
-                }
-                _ => None,
-            })
-        {
-            return provider;
-        }
-    }
-
-    if let Ok(resp) = send_at_command_inner(serial_path, "AT+COPS?").await {
-        if let Some(provider) = resp
-            .lines()
-            .find_map(|l| match crate::at::parser::parse_single_line(l) {
-                Some(ParsedLine::Cops(cops)) => {
-                    if let Some(oper) = cops.oper {
-                        let trimmed = oper.trim();
-                        if !trimmed.is_empty() && trimmed != "????" {
-                            let decoded = decode_hex_ucs2(trimmed);
-                            return Some(if decoded.is_empty() {
-                                trimmed.to_string()
-                            } else {
-                                decoded
-                            });
-                        }
-                    }
-                    None
-                }
-                _ => None,
-            })
-        {
-            return provider;
-        }
-    }
-
-    if let Ok(resp) = send_at_command_inner(serial_path, "AT+QENG=\"servingcell\"").await {
-        if let Some(mccmnc) =
+    if let Ok(resp) = send_at_command_inner(serial_path, "AT+QSPN").await
+        && let Some(provider) =
             resp.lines()
                 .find_map(|l| match crate::at::parser::parse_single_line(l) {
-                    Some(ParsedLine::QengServingCell(cell)) => {
-                        Some(format!("{}{}", cell.mcc, cell.mnc))
+                    Some(ParsedLine::Qspn(qspn)) if !qspn.fnn.is_empty() && qspn.fnn != "????" => {
+                        let decoded = decode_hex_ucs2(&qspn.fnn);
+                        Some(if decoded.is_empty() {
+                            qspn.fnn
+                        } else {
+                            decoded
+                        })
                     }
                     _ => None,
                 })
-        {
-            return match mccmnc.as_str() {
-                "46000" | "46002" | "46007" => "中国移动".to_string(),
-                "46001" => "中国联通".to_string(),
-                "46003" | "46011" => "中国电信".to_string(),
-                _ => "Unknown".to_string(),
-            };
-        }
+    {
+        return provider;
+    }
+
+    if let Ok(resp) = send_at_command_inner(serial_path, "AT+COPS?").await
+        && let Some(provider) =
+            resp.lines()
+                .find_map(|l| match crate::at::parser::parse_single_line(l) {
+                    Some(ParsedLine::Cops(cops)) => {
+                        if let Some(oper) = cops.oper {
+                            let trimmed = oper.trim();
+                            if !trimmed.is_empty() && trimmed != "????" {
+                                let decoded = decode_hex_ucs2(trimmed);
+                                return Some(if decoded.is_empty() {
+                                    trimmed.to_string()
+                                } else {
+                                    decoded
+                                });
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                })
+    {
+        return provider;
+    }
+
+    if let Ok(resp) = send_at_command_inner(serial_path, "AT+QENG=\"servingcell\"").await
+        && let Some(mccmnc) = resp
+            .lines()
+            .find_map(|l| match crate::at::parser::parse_single_line(l) {
+                Some(ParsedLine::QengServingCell(cell)) => {
+                    Some(format!("{}{}", cell.mcc, cell.mnc))
+                }
+                _ => None,
+            })
+    {
+        return match mccmnc.as_str() {
+            "46000" | "46002" | "46007" => "中国移动".to_string(),
+            "46001" => "中国联通".to_string(),
+            "46003" | "46011" => "中国电信".to_string(),
+            _ => "Unknown".to_string(),
+        };
     }
 
     "Unknown".to_string()
@@ -346,8 +384,7 @@ pub async fn query_device_bands(serial_path: &str) -> String {
     if let Ok(resp) = send_at_command_inner(serial_path, "AT+QCAINFO").await {
         for line in resp.lines() {
             let trimmed = line.trim();
-            if let Some(ParsedLine::Qcainfo(entry)) =
-                crate::at::parser::parse_single_line(trimmed)
+            if let Some(ParsedLine::Qcainfo(entry)) = crate::at::parser::parse_single_line(trimmed)
             {
                 let (nr, lte) = classify_qcainfo_band(&entry.band);
                 if let Some(num) = nr {
@@ -395,6 +432,7 @@ pub fn extract_first_data_line(resp: &str) -> Option<String> {
             || upper == "RDY"
             || upper.starts_with("AT+")
             || upper.starts_with("AT&")
+            || upper.starts_with("AT^")
             || upper.starts_with("+CME ERROR:")
             || upper.starts_with("+CMS ERROR:")
             || upper.starts_with("+QIND:")
@@ -541,10 +579,7 @@ mod tests {
             parse_qcfg_usbnet("AT+QCFG=\"usbnet\"\r\n+QCFG: \"usbnet\",1\r\nOK\r\n"),
             Some(1)
         );
-        assert_eq!(
-            parse_qcfg_usbnet("+QCFG:\"usbnet\",2\r\nOK\r\n"),
-            Some(2)
-        );
+        assert_eq!(parse_qcfg_usbnet("+QCFG:\"usbnet\",2\r\nOK\r\n"), Some(2));
         assert_eq!(parse_qcfg_usbnet("OK\r\n"), None);
     }
 
@@ -555,13 +590,12 @@ mod tests {
             vec!["atcmd", "-p", "/dev/smd11", "--", "AT+CSQ"]
         );
         assert_eq!(
-            build_atcmd_args("/dev/smd11", "AT+CMGS=\"10086\"", Some("hi"), None),
+            build_atcmd_args("/dev/smd11", "AT+CMGS=\"10086\"", Some("-100元"), None),
             vec![
                 "atcmd",
                 "-p",
                 "/dev/smd11",
-                "--message",
-                "hi",
+                "--message=-100元",
                 "--",
                 "AT+CMGS=\"10086\""
             ]

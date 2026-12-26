@@ -51,7 +51,11 @@ async fn run_server() -> anyhow::Result<()> {
     let backend: Arc<dyn HardwareBackend> = if serial_port_accessible(&config.serial_path) {
         Arc::new(RealBackend::new(config.serial_path.clone()).await)
     } else {
-        push_log("WARN", "System", "未检测到串口设备，已自动开启模拟测试模式 (MockBackend)");
+        push_log(
+            "WARN",
+            "System",
+            "未检测到串口设备，已自动开启模拟测试模式 (MockBackend)",
+        );
         Arc::new(MockBackend)
     };
     let device_name = backend.device_name().to_string();

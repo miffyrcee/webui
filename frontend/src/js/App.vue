@@ -123,6 +123,7 @@ const sms = reactive({
 
 const usb = reactive({
   mode: 0,
+  supported: true,
   applying: false,
   statusText: '等待操作反馈...',
   current: { name: '--', desc: '未知', num: '--', updated: '--' },
@@ -294,7 +295,9 @@ function resetBandLock() {
 }
 
 function applyCellLock() {
-  if (!net.cellLock.pci || !net.cellLock.earfcn) {
+  const pciStr = String(net.cellLock.pci ?? '').trim();
+  const earfcnStr = String(net.cellLock.earfcn ?? '').trim();
+  if (pciStr === '' || earfcnStr === '') {
     net.cellLock.statusText = '✗ 请填写 PCI 和 EARFCN';
     return;
   }
@@ -313,15 +316,19 @@ function unlockCell() {
 
 function startNetworkScan() {
   if (net.scan.scanning) return;
+  const res = request(ACTIONS.NETWORK_SCAN, payload.networkScan(), {
+    expect: TYPES.SCAN_RESULT,
+    timeoutMs: SCAN_TIMEOUT_MS,
+  });
+  if (res && res.ok === false) {
+    net.scan.statusText = `✗ 无法发起扫频 (${res.reason || '连接未就绪'})`;
+    return;
+  }
   net.scan.scanning = true;
   net.scan.btnText = '正在扫描中...';
   net.scan.statusText = '射频深度扫描中（最长约 240 秒），请勿切网或断电。';
   ui.globalLoading = true;
   ui.loadingText = '正在执行基站深度扫频，请耐心等待...';
-  request(ACTIONS.NETWORK_SCAN, payload.networkScan(), {
-    expect: TYPES.SCAN_RESULT,
-    timeoutMs: SCAN_TIMEOUT_MS,
-  });
 }
 
 function runDiag(sub) {
@@ -450,6 +457,15 @@ function refreshBackendLogs() {
   request(ACTIONS.GET_BACKEND_LOG, payload.getBackendLog(), { expect: TYPES.BACKEND_LOG });
 }
 
+function resetPendingFlags() {
+  ui.globalLoading = false;
+  net.scan.scanning = false;
+  net.scan.btnText = '触发扫频';
+  // 超时/断线时必须解锁互斥标志位，否则频段/USB 按钮会永久置灰
+  net.bandResetPending = false;
+  usb.applying = false;
+}
+
 // ---- 生命周期挂载与路由绑定 ----
 onMounted(() => {
   ui.theme = applyDocumentTheme(resolveInitialTheme());
@@ -468,7 +484,10 @@ onMounted(() => {
       if (data?.network_provider) telemetry.network_provider = data.network_provider;
       if (data?.apn) {
         telemetry.apn = data.apn;
-        if (!net.apnForm.apn) net.apnForm.apn = data.apn;
+        const cleanApn = String(data.apn).trim();
+        if (!net.apnForm.apn && !['', '--', 'NA', 'N/A'].includes(cleanApn.toUpperCase())) {
+          net.apnForm.apn = cleanApn;
+        }
       }
     },
     [TYPES.DEVICE_INFO]: (data) => {
@@ -551,16 +570,21 @@ onMounted(() => {
     },
     [TYPES.USB_CONFIG_INFO]: (data) => {
       if (data?.success && data.config) {
-        if (Array.isArray(data.config.supported_modes) && data.config.supported_modes.length > 0) {
+        if (Array.isArray(data.config.supported_modes)) {
           device.supported_usb_modes = data.config.supported_modes.map(Number);
         }
+        const supported = Boolean(data.config.usbnet_supported) && device.supported_usb_modes.length > 0;
+        usb.supported = supported;
         usb.mode = data.config.usbnet_mode;
         usb.current = {
           name: data.config.usbnet_supported ? MODE_NAMES[data.config.usbnet_mode] || '未知' : 'N/A',
           desc: data.config.usbnet_name || '--',
-          num: String(data.config.usbnet_mode),
+          num: data.config.usbnet_supported ? String(data.config.usbnet_mode) : '--',
           updated: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
         };
+        usb.statusText = supported ? '✓ USB 配置已刷新' : (data.config.usbnet_name || '当前模组不支持 Quectel USB 模式切换');
+      } else {
+        usb.statusText = `✗ ${data?.msg || '查询 USB 配置失败'}`;
       }
     },
     [TYPES.USB_NET_RES]: (data) => {
@@ -578,6 +602,9 @@ onMounted(() => {
         const active = data.list.find((i) => i.state === 1);
         if (active) net.mbn.selected = String(active.name);
         net.mbn.statusText = `✓ 已载入 ${data.list.length} 个配置文件`;
+      } else {
+        net.mbn.list = [];
+        net.mbn.statusText = `✗ ${data?.msg || '拉取 MBN 列表失败'}`;
       }
     },
     [TYPES.MBN_SET_RES]: (data) => {
@@ -591,7 +618,7 @@ onMounted(() => {
           net.imeiStatusText = `✓ 读取成功: ${data.imei || '--'}`;
         }
       } else {
-        net.imeiStatusText = '✗ 操作失败';
+        net.imeiStatusText = `✗ ${data?.msg || '操作失败'}`;
       }
     },
     [TYPES.SIM_SLOT_RES]: (data) => {
@@ -606,7 +633,8 @@ onMounted(() => {
     },
     [TYPES.AT_RES]: (data) => {
       const text = parseAtResponse(data);
-      if (text.includes('+CMGL:')) HANDLERS[TYPES.SMS_LIST](text);
+      // 避免把控制台手动执行的 AT+CMGL=?（形如 +CMGL: (...)）吞进短信收件箱
+      if (/^\+CMGL:\s*\d+/m.test(text)) HANDLERS[TYPES.SMS_LIST](text);
       else {
         logs.history.push(text);
         nextTick(() => {
@@ -641,22 +669,31 @@ onMounted(() => {
       wsState.pending = list;
     },
     onTimeout({ expect }) {
-      ui.globalLoading = false;
-      net.scan.scanning = false;
-      net.scan.btnText = '触发扫频';
-      // 超时同样要解锁互斥标志位，否则频段/U 盘按钮会永久置灰
-      net.bandResetPending = false;
-      usb.applying = false;
+      // 按超时的回执类型定向解锁，避免无关请求超时误关正在进行的扫频弹窗或按钮锁定
+      if (expect === TYPES.SCAN_RESULT) {
+        ui.globalLoading = false;
+        net.scan.scanning = false;
+        net.scan.btnText = '触发扫频';
+        net.scan.statusText = '✗ 扫频超时，请稍后重试';
+      } else if (expect === TYPES.BAND_LOCK_RES) {
+        net.bandResetPending = false;
+        net.bandLockStatusText = '✗ 频段锁定超时';
+      } else if (expect === TYPES.USB_NET_RES) {
+        usb.applying = false;
+        usb.statusText = '✗ USB 模式应用超时';
+      } else if (expect === TYPES.USB_CONFIG_INFO) {
+        usb.statusText = '✗ 查询 USB 配置超时';
+      } else if (expect === TYPES.CELL_LOCK_RES) {
+        net.cellLock.statusText = '✗ 小区锁定超时';
+      } else if (expect === TYPES.MBN_LIST_RES || expect === TYPES.MBN_SET_RES) {
+        net.mbn.statusText = '✗ MBN 操作超时';
+      }
       logs.backend.push(`✗ [超时] ${expect} 未收到硬件回执`);
     },
     // 断线会批量中止所有 pending：各 store 的「进行中」状态必须在这里统一解锁，
     // 否则重连成功后 UI 仍停在 ⏳ 进行中（后端永远不会再补发这次回执）
     onPendingAborted(reason) {
-      ui.globalLoading = false;
-      net.scan.scanning = false;
-      net.scan.btnText = '触发扫频';
-      net.bandResetPending = false;
-      usb.applying = false;
+      resetPendingFlags();
       net.netStatusText = '✗ 通信中断';
       net.simSlotStatusText = '';
       net.bandLockStatusText = '就绪';
@@ -1041,8 +1078,16 @@ onMounted(() => {
                 </option>
               </select>
               <input v-model="net.apnForm.apn" placeholder="APN 接入点 (如 3gnet)" :class="inputVariants()" />
-              <input v-model="net.apnForm.user" placeholder="用户名（可选）" :class="inputVariants()" />
-              <input v-model="net.apnForm.pass" type="password" placeholder="密码（可选）" :class="inputVariants()" />
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input v-model="net.apnForm.user" placeholder="用户名（可选）" :class="inputVariants()" />
+                <input v-model="net.apnForm.pass" type="password" placeholder="密码（可选）" :class="inputVariants()" />
+                <select v-model="net.apnForm.auth" class="select select-bordered select-sm w-full">
+                  <option value="0">无鉴权 (NONE)</option>
+                  <option value="1">PAP 鉴权</option>
+                  <option value="2">CHAP 鉴权</option>
+                  <option value="3">PAP / CHAP</option>
+                </select>
+              </div>
               <button type="button" :class="btnVariants({ intent: 'primary', size: 'sm', block: true })" @click="applyApn">
                 保存并应用 APN
               </button>
@@ -1284,6 +1329,7 @@ onMounted(() => {
                 </select>
                 <button type="button" :class="btnVariants({ intent: 'primary', size: 'xs' })" @click="applyMbn">应用 MBN</button>
               </div>
+              <div v-if="net.mbn.statusText" class="text-[11px] font-mono min-h-[16px]">{{ net.mbn.statusText }}</div>
               <pre class="terminal-box max-h-48 overflow-y-auto" :class="{ 'terminal-box-error': net.diag.isError }">{{ net.diag.outputText }}</pre>
             </div>
 
@@ -1415,12 +1461,16 @@ onMounted(() => {
         <!-- ===================== 4. USB ===================== -->
         <div v-show="ui.currentTab === 'usb'" class="tab-panel space-y-6">
           <div :class="cardVariants()" class="p-4 space-y-3">
-            <div class="font-bold text-xs uppercase text-primary border-b border-base-300 pb-2">USB 网络模式控制</div>
-            <div class="grid gap-2.5" :class="usbGridClass">
+            <div class="font-bold text-xs uppercase text-primary border-b border-base-300 pb-2 flex items-center justify-between">
+              <span>USB 网络模式控制</span>
+              <span v-if="availableUsbModes.length === 0 || !usb.supported" :class="badgeVariants({ intent: 'warning' })">不支持</span>
+            </div>
+            <div v-if="availableUsbModes.length > 0" class="grid gap-2.5" :class="usbGridClass">
               <button
                 v-for="m in availableUsbModes"
                 :key="m.value"
                 type="button"
+                :disabled="!usb.supported"
                 class="btn btn-sm flex flex-col items-center justify-center h-auto py-3 rounded-xl transition-all"
                 :class="usb.mode === m.value ? 'btn-primary shadow-md' : 'btn-outline'"
                 @click="usb.mode = m.value"
@@ -1429,9 +1479,12 @@ onMounted(() => {
                 <span class="text-[10px] opacity-75 mt-0.5">{{ m.desc }}</span>
               </button>
             </div>
+            <div v-else class="bg-base-200/80 rounded-xl p-3 text-xs opacity-75">
+              当前模组 ({{ device.badge }}) 不支持 Quectel <code class="font-mono">AT+QCFG="usbnet"</code> 模式切换。
+            </div>
             <button
               type="button"
-              :disabled="usb.applying"
+              :disabled="usb.applying || availableUsbModes.length === 0 || !usb.supported"
               :class="btnVariants({ intent: 'primary', size: 'sm', block: true })"
               @click="applyUsbMode"
             >

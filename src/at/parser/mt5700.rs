@@ -6,6 +6,7 @@
 //!   - `"LTE",<rssi>,<rsrp>,<sinr>,<rsrq>`
 //!   - `"WCDMA",<rssi>,<rscp>,<ecio>`
 //!   - `"GSM",<rssi>`
+//!
 //!   换算公式（`255` 表示未知/不可测）：
 //!   - RSRP: `-140 + n` dBm
 //!   - SINR: `-20 + 0.2 * n` dB
@@ -45,7 +46,9 @@ fn decode_rsrq(raw: &str) -> Option<f64> {
 }
 
 fn rsrp_to_percent(rsrp: i32) -> i32 {
-    (((rsrp + 140) as f64 / 96.0) * 100.0).round().clamp(0.0, 100.0) as i32
+    (((rsrp + 140) as f64 / 96.0) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as i32
 }
 
 fn rsrq_to_percent(rsrq: f64) -> i32 {
@@ -98,10 +101,10 @@ pub fn parse_hcsq(raw: &str, telemetry: &mut TelemetryData) {
             _ => continue,
         };
 
-        if let Some(m) = mode_label {
-            if telemetry.network_mode.is_none() {
-                telemetry.network_mode = Some(m.to_string());
-            }
+        if let Some(m) = mode_label
+            && telemetry.network_mode.is_none()
+        {
+            telemetry.network_mode = Some(m.to_string());
         }
         if let Some(v) = rsrp {
             let pct = rsrp_to_percent(v);
@@ -119,8 +122,9 @@ pub fn parse_hcsq(raw: &str, telemetry: &mut TelemetryData) {
     }
 }
 
-/// 解析 `AT^CHIPTEMP?` 响应，取有效测温通道中的最高结温（℃）。
-/// 兼容直接返回摄氏度（如 `42`）与十分之一摄氏度（如 `425` -> `42.5°C`）两种固件格式。
+/// 解析 `AT^CHIPTEMP?` 响应，取有效测温通道中的最高结温（格式化为整数 `°C`）。
+/// 兼容直接返回摄氏度（如 `42`）与十分之一摄氏度（如 `425` -> `42 °C`）两种固件格式，
+/// 按整行统一判定单位避免低温通道被误判，并支持零下工作温度（`-40..=150 °C`）。
 pub fn parse_chiptemp(raw: &str) -> Option<String> {
     let mut max_c: Option<f64> = None;
 
@@ -128,16 +132,19 @@ pub fn parse_chiptemp(raw: &str) -> Option<String> {
         let Some(fields) = fields_after_prefix(line.trim(), "^CHIPTEMP:") else {
             continue;
         };
-        for f in fields {
-            let Ok(v) = f.trim().parse::<f64>() else {
-                continue;
-            };
-            // 排除无效占位值（如 65535 / -32768 / 0）
-            if v <= -40.0 || v >= 2000.0 || v == 0.0 {
-                continue;
-            }
-            let c = if v > 150.0 { v / 10.0 } else { v };
-            if (0.0..=150.0).contains(&c) {
+        let valid_raw: Vec<f64> = fields
+            .iter()
+            .filter_map(|f| f.trim().parse::<f64>().ok())
+            // 排除常见无效占位值（如 65535 / -32768 / 0）
+            .filter(|&v| v > -400.0 && v < 2000.0 && v != 0.0)
+            .collect();
+        if valid_raw.is_empty() {
+            continue;
+        }
+        let is_tenths = valid_raw.iter().any(|&v| v.abs() > 150.0);
+        for v in valid_raw {
+            let c = if is_tenths { v / 10.0 } else { v };
+            if (-40.0..=150.0).contains(&c) {
                 max_c = Some(max_c.map_or(c, |m| m.max(c)));
             }
         }
@@ -178,7 +185,7 @@ pub fn parse_dsflowqry(raw: &str) -> Option<String> {
     })
 }
 
-/// 解析 `AT^MONSC` 服务小区信息（兼容 NR / LTE / WCDMA 常见字段）。
+/// 解析 `AT^MONSC` 服务小区信息（兼容 NR / LTE 常见字段）。
 pub fn parse_monsc(raw: &str, telemetry: &mut TelemetryData) {
     for line in raw.lines() {
         let Some(fields) = fields_after_prefix(line.trim(), "^MONSC:") else {
@@ -189,53 +196,38 @@ pub fn parse_monsc(raw: &str, telemetry: &mut TelemetryData) {
             .map(|s| s.trim().to_ascii_uppercase())
             .unwrap_or_default();
 
-        match rat.as_str() {
-            "NR" => {
-                // ^MONSC: NR,<mcc>,<mnc>,<arfcn>,<scell_type>,<cell_id>,<pci>,<tac>,<rsrp>,<rsrq>,<sinr>
-                telemetry.network_mode = Some("NR5G".to_string());
-                if let (Some(mcc), Some(mnc)) = (fields.get(1), fields.get(2)) {
-                    if !mcc.is_empty() && !mnc.is_empty() {
-                        telemetry.mccmnc = Some(format!("{}{}", mcc, mnc));
-                    }
-                }
-                if let Some(arfcn) = fields.get(3).filter(|s| !s.is_empty()) {
-                    telemetry.earfcn = Some(arfcn.clone());
-                }
-                if let Some(cid) = fields.get(5).filter(|s| !s.is_empty()) {
-                    telemetry.cell_id = Some(cid.clone());
-                }
-                if let Some(pci) = fields.get(6).filter(|s| !s.is_empty()) {
-                    telemetry.pci = Some(pci.clone());
-                }
-                if let Some(tac) = fields.get(7).filter(|s| !s.is_empty()) {
-                    telemetry.tac = Some(tac.clone());
-                }
-                return;
-            }
-            "LTE" => {
-                // ^MONSC: LTE,<mcc>,<mnc>,<earfcn>,<cell_id>,<pci>,<tac>,...
-                telemetry.network_mode = Some("LTE".to_string());
-                if let (Some(mcc), Some(mnc)) = (fields.get(1), fields.get(2)) {
-                    if !mcc.is_empty() && !mnc.is_empty() {
-                        telemetry.mccmnc = Some(format!("{}{}", mcc, mnc));
-                    }
-                }
-                if let Some(earfcn) = fields.get(3).filter(|s| !s.is_empty()) {
-                    telemetry.earfcn = Some(earfcn.clone());
-                }
-                if let Some(cid) = fields.get(4).filter(|s| !s.is_empty()) {
-                    telemetry.cell_id = Some(cid.clone());
-                }
-                if let Some(pci) = fields.get(5).filter(|s| !s.is_empty()) {
-                    telemetry.pci = Some(pci.clone());
-                }
-                if let Some(tac) = fields.get(6).filter(|s| !s.is_empty()) {
-                    telemetry.tac = Some(tac.clone());
-                }
-                return;
-            }
+        // NR:  ^MONSC: NR,<mcc>,<mnc>,<arfcn>,<scell_type>,<cell_id>,<pci>,<tac>,...
+        // LTE: ^MONSC: LTE,<mcc>,<mnc>,<earfcn>,<cell_id>,<pci>,<tac>,...
+        let (mode_label, cid_idx, pci_idx, tac_idx, is_nr) = match rat.as_str() {
+            "NR" => ("NR5G", 5, 6, 7, true),
+            "LTE" => ("LTE", 4, 5, 6, false),
             _ => continue,
+        };
+
+        telemetry.network_mode = Some(mode_label.to_string());
+        if let (Some(mcc), Some(mnc)) = (fields.get(1), fields.get(2))
+            && !mcc.is_empty()
+            && !mnc.is_empty()
+        {
+            telemetry.mccmnc = Some(format!("{}{}", mcc, mnc));
         }
+        if let Some(arfcn) = fields.get(3).filter(|s| !s.is_empty()) {
+            telemetry.earfcn = Some(arfcn.clone());
+        }
+        if let Some(cid) = fields.get(cid_idx).filter(|s| !s.is_empty()) {
+            telemetry.cell_id = Some(cid.clone());
+            if let Ok(cid_num) = u64::from_str_radix(cid, 16) {
+                let shift = if is_nr { 14 } else { 8 };
+                telemetry.enb_id = Some(format!("{}", cid_num >> shift));
+            }
+        }
+        if let Some(pci) = fields.get(pci_idx).filter(|s| !s.is_empty()) {
+            telemetry.pci = Some(pci.clone());
+        }
+        if let Some(tac) = fields.get(tac_idx).filter(|s| !s.is_empty()) {
+            telemetry.tac = Some(tac.clone());
+        }
+        return;
     }
 }
 
@@ -273,10 +265,15 @@ mod tests {
             parse_chiptemp("^CHIPTEMP: 38,44,41,65535\r\nOK\r\n"),
             Some("44 °C".to_string())
         );
-        // 十分之一摄氏度
+        // 十分之一摄氏度（含低温通道 120 = 12.0 °C，不可误判为 120 °C）
         assert_eq!(
-            parse_chiptemp("^CHIPTEMP: 410,462,395\r\nOK\r\n"),
+            parse_chiptemp("^CHIPTEMP: 120,410,462,395\r\nOK\r\n"),
             Some("46 °C".to_string())
+        );
+        // 零下工作温度
+        assert_eq!(
+            parse_chiptemp("^CHIPTEMP: -15,-8\r\nOK\r\n"),
+            Some("-8 °C".to_string())
         );
         // 无有效传感器
         assert_eq!(parse_chiptemp("^CHIPTEMP: 65535,0,-32768\r\n"), None);
@@ -288,9 +285,18 @@ mod tests {
             parse_mt5700_iccid("^ICCID: 89860012345678901234\r\nOK\r\n").as_deref(),
             Some("89860012345678901234")
         );
-        assert_eq!(parse_ndisstatqry("^NDISSTATQRY: 1,,,\"IPV4\"\r\n"), Some(true));
-        assert_eq!(parse_ndisstatqry("^NDISSTATQRY: 0,,,\"IPV4\"\r\n"), Some(false));
-        let flow = parse_dsflowqry("^DSFLOWQRY: 00000100,00000000,00000000,0000000000000400,0000000000000800\r\n").unwrap();
+        assert_eq!(
+            parse_ndisstatqry("^NDISSTATQRY: 1,,,\"IPV4\"\r\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_ndisstatqry("^NDISSTATQRY: 0,,,\"IPV4\"\r\n"),
+            Some(false)
+        );
+        let flow = parse_dsflowqry(
+            "^DSFLOWQRY: 00000100,00000000,00000000,0000000000000400,0000000000000800\r\n",
+        )
+        .unwrap();
         assert!(flow.contains("TX 1.00 KB") && flow.contains("RX 2.00 KB"));
     }
 
@@ -304,6 +310,7 @@ mod tests {
         assert_eq!(nr.mccmnc.as_deref(), Some("46000"));
         assert_eq!(nr.earfcn.as_deref(), Some("627264"));
         assert_eq!(nr.cell_id.as_deref(), Some("12345678"));
+        assert!(nr.enb_id.is_some());
         assert_eq!(nr.pci.as_deref(), Some("321"));
         assert_eq!(nr.tac.as_deref(), Some("1001"));
 
@@ -311,6 +318,7 @@ mod tests {
         parse_monsc("^MONSC: LTE,460,01,1850,ABCDEF,251,4521\r\n", &mut lte);
         assert_eq!(lte.mccmnc.as_deref(), Some("46001"));
         assert_eq!(lte.earfcn.as_deref(), Some("1850"));
+        assert_eq!(lte.enb_id.as_deref(), Some("43981"));
         assert_eq!(lte.pci.as_deref(), Some("251"));
         assert_eq!(lte.tac.as_deref(), Some("4521"));
     }

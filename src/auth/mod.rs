@@ -23,9 +23,7 @@ pub fn extract_token_from_headers(headers: &HeaderMap) -> Option<String> {
         .ok()?
         .split(';')
         .find_map(|cookie| {
-            let mut parts = cookie.trim().splitn(2, '=');
-            let name = parts.next()?;
-            let value = parts.next()?;
+            let (name, value) = cookie.trim().split_once('=')?;
             if name == "auth_token" {
                 Some(value.to_string())
             } else {
@@ -55,6 +53,15 @@ pub fn jwt_decode(token: &str, secret: &str) -> Result<Claims, String> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return Err("无效的 JWT 令牌格式".to_string());
+    }
+
+    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[0])
+        .map_err(|e| format!("Base64 解码失败: {}", e))?;
+    let header_json: serde_json::Value =
+        serde_json::from_slice(&header_bytes).map_err(|e| e.to_string())?;
+    if header_json.get("alg").and_then(|v| v.as_str()) != Some("HS256") {
+        return Err("不支持的 JWT 算法".to_string());
     }
 
     let signing_input = format!("{}.{}", parts[0], parts[1]);

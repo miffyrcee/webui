@@ -18,15 +18,15 @@ pub fn get_soc_temperature() -> Option<String> {
         "/sys/class/thermal/thermal_zone1/temp",
     ];
     for path in &paths {
-        if let Ok(content) = fs::read_to_string(path) {
-            if let Ok(milli_c) = content.trim().parse::<f32>() {
-                let val = if milli_c > 1000.0 {
-                    milli_c / 1000.0
-                } else {
-                    milli_c
-                };
-                return Some(format!("{:.0} °C", val));
-            }
+        if let Ok(content) = fs::read_to_string(path)
+            && let Ok(milli_c) = content.trim().parse::<f32>()
+        {
+            let val = if milli_c > 1000.0 {
+                milli_c / 1000.0
+            } else {
+                milli_c
+            };
+            return Some(format!("{:.0} °C", val));
         }
     }
     None
@@ -96,10 +96,10 @@ pub fn get_memory_usage() -> Option<String> {
             if let Some(v) = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()) {
                 mem_total = v;
             }
-        } else if line.starts_with("MemAvailable:") {
-            if let Some(v) = line.split_whitespace().nth(1).and_then(|s| s.parse().ok()) {
-                mem_avail = v;
-            }
+        } else if line.starts_with("MemAvailable:")
+            && let Some(v) = line.split_whitespace().nth(1).and_then(|s| s.parse().ok())
+        {
+            mem_avail = v;
         }
     }
     if mem_total == 0 || mem_avail == 0 {

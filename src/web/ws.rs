@@ -41,8 +41,13 @@ pub async fn ws_handler(
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
 
     if let (Some(host_val), Some(origin_val)) = (host, origin) {
-        // 使用 :// 正确切割协议头，避免 trim_start_matches 链式调用的缺陷
-        let origin_host = origin_val.split("://").nth(1).unwrap_or(origin_val);
+        let (origin_scheme, origin_host) = match origin_val.split_once("://") {
+            Some((scheme, rest)) => (Some(scheme), rest),
+            None => (None, origin_val),
+        };
+        let https_active = state.enable_https.load(Ordering::Relaxed);
+        let scheme_mismatch =
+            https_active && origin_scheme.is_some_and(|s| !s.eq_ignore_ascii_case("https"));
         // 仅对默认 HTTP/HTTPS 端口剥离，显式其他端口保留参与比对
         let origin_compare = origin_host
             .strip_suffix(":80")
@@ -52,7 +57,7 @@ pub async fn ws_handler(
             .strip_suffix(":80")
             .or_else(|| host_val.strip_suffix(":443"))
             .unwrap_or(host_val);
-        if origin_compare != host_compare {
+        if scheme_mismatch || !origin_compare.eq_ignore_ascii_case(host_compare) {
             push_log(
                 "WARN",
                 "WS",
@@ -112,12 +117,18 @@ pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                                     break;
                                 }
                             }
-                            Err(_) => continue, // 通道满跳过旧消息或已关闭
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                    Some(reply) = local_rx.recv() => {
-                        if ws_sender.send(reply).await.is_err() {
-                            break;
+                    reply = local_rx.recv() => {
+                        match reply {
+                            Some(msg) => {
+                                if ws_sender.send(msg).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
                         }
                     }
                 }
@@ -242,9 +253,20 @@ pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                         "set_cell_lock" => {
                             let payload = cmd.payload.as_ref();
                             let tech = payload.and_then(|p| p.get("tech")).and_then(|v| v.as_str()).unwrap_or("lte").to_string();
-                            let pci = payload.and_then(|p| p.get("pci")).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            let earfcn = payload.and_then(|p| p.get("earfcn")).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            let band = payload.and_then(|p| p.get("band")).and_then(|v| v.as_u64()).map(|v| v as u32);
+                            let pci = payload
+                                .and_then(|p| p.get("pci"))
+                                .and_then(|v| v.as_u64())
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0);
+                            let earfcn = payload
+                                .and_then(|p| p.get("earfcn"))
+                                .and_then(|v| v.as_u64())
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0);
+                            let band = payload
+                                .and_then(|p| p.get("band"))
+                                .and_then(|v| v.as_u64())
+                                .and_then(|v| u32::try_from(v).ok());
                             let enable = payload.and_then(|p| p.get("enable")).and_then(|v| v.as_bool()).unwrap_or(true);
                             AtAction::SetCellLock { tech, pci, earfcn, band, enable }
                         }
@@ -267,17 +289,50 @@ pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                             AtAction::SetNetworkMode(mode)
                         }
                         "set_usb_net_mode" => {
-                            let mode = cmd.payload.as_ref()
-                                .and_then(|p| p.as_u64().or_else(|| p.as_str().and_then(|s| s.parse::<u64>().ok())))
-                                .unwrap_or(0) as u8;
+                            let Some(mode) = cmd
+                                .payload
+                                .as_ref()
+                                .and_then(|p| {
+                                    p.as_u64()
+                                        .or_else(|| p.as_str().and_then(|s| s.parse::<u64>().ok()))
+                                })
+                                .and_then(|v| u8::try_from(v).ok())
+                            else {
+                                let _ = local_tx
+                                    .send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "usb_net_res",
+                                            "data": { "success": false, "msg": "无效的 USB 模式数值" }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                                continue;
+                            };
                             AtAction::SetUsbNetMode(mode)
                         }
                         "get_usb_config" => AtAction::GetUsbConfig,
                         "set_sim_slot" => {
-                            let slot = cmd.payload.as_ref()
+                            let Some(slot) = cmd
+                                .payload
+                                .as_ref()
                                 .and_then(|p| p.get("slot"))
                                 .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as u32;
+                                .and_then(|v| u32::try_from(v).ok())
+                            else {
+                                let _ = local_tx
+                                    .send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "sim_slot_res",
+                                            "data": { "success": false, "msg": "无效的 SIM 卡槽数值" }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                                continue;
+                            };
                             AtAction::SetSimSlot(slot)
                         }
                         "get_mbn_list" => AtAction::GetMbnList,
@@ -319,16 +374,22 @@ pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                         }
                     };
 
-                    if state_inner.command_tx.send(AtRequest { action, resp_tx }).await.is_ok() {
-                        if let Ok(reply) = resp_rx.await {
-                            if local_tx
-                                .send(Message::Text(reply.to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                break;
+                    // 投递给独占 Actor 后由独立轻量任务等待回执并回发，
+                    // 避免长耗时指令（如 AT+COPS=? 240s 扫频）阻塞 Ping→Pong 心跳与控制帧。
+                    if state_inner
+                        .command_tx
+                        .send(AtRequest { action, resp_tx })
+                        .await
+                        .is_ok()
+                    {
+                        let reply_tx = local_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok(reply) = resp_rx.await {
+                                let _ = reply_tx
+                                    .send(Message::Text(reply.to_string().into()))
+                                    .await;
                             }
-                        }
+                        });
                     }
                 } else {
                     push_log("WARN", "WS", &format!("WS 收到无法解析的消息: {:?}", text.as_str()));
@@ -338,6 +399,7 @@ pub async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
         } => {}
     };
 
+    drop(broadcast_rx);
     // _guard.drop() 自动根据 is_view_active 标志决定是否递减
 
     push_log(

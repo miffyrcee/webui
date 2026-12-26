@@ -52,12 +52,11 @@ pub struct NonceResponse {
 
 /// 从请求头中提取客户端 IP
 pub fn client_ip(headers: &HeaderMap) -> String {
-    if let Some(val) = headers.get("x-forwarded-for") {
-        if let Ok(val) = val.to_str() {
-            if let Some(ip) = val.split(',').next() {
-                return ip.trim().to_string();
-            }
-        }
+    if let Some(val) = headers.get("x-forwarded-for")
+        && let Ok(val) = val.to_str()
+        && let Some(ip) = val.split(',').next()
+    {
+        return ip.trim().to_string();
     }
     "unknown".to_string()
 }
@@ -122,7 +121,10 @@ pub async fn login_post_handler(
         push_log(
             "WARN",
             "Auth",
-            &format!("登录失败(用户名不存在): 用户 '{}' 从 {}", payload.username, ip),
+            &format!(
+                "登录失败(用户名不存在): 用户 '{}' 从 {}",
+                payload.username, ip
+            ),
         );
         return (
             StatusCode::UNAUTHORIZED,
@@ -165,7 +167,9 @@ pub async fn login_post_handler(
 
         let cookie = build_auth_cookie(
             &token,
-            state.enable_https.load(std::sync::atomic::Ordering::Acquire),
+            state
+                .enable_https
+                .load(std::sync::atomic::Ordering::Acquire),
         );
 
         Response::builder()

@@ -17,9 +17,9 @@ pub struct QuimslotResponse {
 /// Parsed +QSPN response fields
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct QspnResponse {
-    pub fnn: String,   // Full Network Name
-    pub snn: String,   // Short Network Name
-    pub spn: String,   // Service Provider Name
+    pub fnn: String, // Full Network Name
+    pub snn: String, // Short Network Name
+    pub spn: String, // Service Provider Name
     pub alphabet: String,
 }
 
@@ -61,9 +61,9 @@ pub struct CgpaddrEntry {
 /// A parsed +QENG: "servingcell" line (single component carrier)
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct QengServingCell {
-    pub connection_status: String,  // e.g. "CONNECT", "NOCONN"
-    pub rat: String,                // e.g. "NR5G-SA", "NR5G-NSA", "LTE"
-    pub opmode: String,             // e.g. "TDD", "FDD"
+    pub connection_status: String, // e.g. "CONNECT", "NOCONN"
+    pub rat: String,               // e.g. "NR5G-SA", "NR5G-NSA", "LTE"
+    pub opmode: String,            // e.g. "TDD", "FDD"
     pub mcc: String,
     pub mnc: String,
     pub cell_id: String,
@@ -82,7 +82,7 @@ pub struct QengServingCell {
 /// Parsed +QCAINFO entry (one PCC or SCC line)
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct QcainfoEntry {
-    pub component: String,  // "PCC" or "SCC"
+    pub component: String, // "PCC" or "SCC"
     pub earfcn: String,
     pub bandwidth: String,
     pub band: String,
@@ -109,7 +109,7 @@ pub struct CnumResponse {
 /// Parsed +QENG: "neighbourcell" line
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct QengNeighbourCell {
-    pub rat: String,     // e.g. "LTE" or "NR5G"
+    pub rat: String, // e.g. "LTE" or "NR5G"
     pub mcc: String,
     pub mnc: String,
     pub pci: String,
@@ -127,4 +127,3 @@ pub struct QmbncfgEntry {
     pub state: u32,
     pub name: String,
 }
-

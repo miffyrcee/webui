@@ -43,7 +43,10 @@ pub enum AtAction {
     /// true=ON, false=OFF
     FlightMode(bool),
     /// (is_nr5g, bands) — true=NR5G, false=LTE; "all" 或 "" 恢复所有频段
-    SetBandLock { is_nr5g: bool, bands: String },
+    SetBandLock {
+        is_nr5g: bool,
+        bands: String,
+    },
     /// (tech, pci, earfcn, band, enable) — enable=false 解除锁定
     SetCellLock {
         tech: String,
@@ -73,9 +76,14 @@ pub enum AtAction {
     /// (imei) — 写入 IMEI（AT+EGMR=1,7,"<imei>"）
     WriteImei(String),
     /// (driver, pcie_rc) — M.2 网口配置：加载网卡驱动 + 配置 PCIe/数据通道，原子执行
-    SetEthConfig { driver: String, pcie_rc: bool },
+    SetEthConfig {
+        driver: String,
+        pcie_rc: bool,
+    },
     /// (mode) — IP Passthrough 配置：dmz 准直通 / nat 标准路由，原子执行
-    SetIpptConfig { mode: String },
+    SetIpptConfig {
+        mode: String,
+    },
 }
 
 pub struct AtRequest {

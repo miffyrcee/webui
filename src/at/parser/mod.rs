@@ -1,9 +1,6 @@
 //! Parsers for AT command responses.
 
-use crate::at::{
-    response::*,
-    utils::decode_hex_ucs2,
-};
+use crate::at::{response::*, utils::decode_hex_ucs2};
 
 fn split_at_fields(body: &str) -> Vec<String> {
     let mut fields = Vec::new();
@@ -26,7 +23,8 @@ fn split_at_fields(body: &str) -> Vec<String> {
 }
 
 fn fields_after_prefix(line: &str, prefix: &str) -> Option<Vec<String>> {
-    line.strip_prefix(prefix).map(|body| split_at_fields(body.trim()))
+    line.strip_prefix(prefix)
+        .map(|body| split_at_fields(body.trim()))
 }
 
 /// 判断 APN 是否为可用的数据 APN（跳过 ims 等信令 APN）
@@ -60,8 +58,6 @@ pub enum ParsedLine {
     Other(String),
 }
 
-/// 将移远 5G NR 频宽索引代码转换为实际 MHz 数
-
 mod mt5700;
 mod radio;
 mod status;
@@ -77,6 +73,7 @@ pub use self::status::{
 #[cfg(test)]
 mod tests;
 
+/// Parse a single line of AT response using prefix matching + AT CSV field split.
 pub fn parse_single_line(line: &str) -> Option<ParsedLine> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -85,25 +82,42 @@ pub fn parse_single_line(line: &str) -> Option<ParsedLine> {
     if trimmed == "OK" {
         return Some(ParsedLine::Ok);
     }
-    if trimmed == "ERROR" || trimmed.starts_with("+CME ERROR:") || trimmed.starts_with("+CMS ERROR:") {
+    if trimmed == "ERROR"
+        || trimmed.starts_with("+CME ERROR:")
+        || trimmed.starts_with("+CMS ERROR:")
+    {
         return Some(ParsedLine::Error);
     }
 
     if let Some(values) = fields_after_prefix(trimmed, "+CPIN:") {
-        return Some(ParsedLine::Cpin(CpinResponse { status: values.into_iter().next().unwrap_or_default() }));
+        return Some(ParsedLine::Cpin(CpinResponse {
+            status: values.into_iter().next().unwrap_or_default(),
+        }));
     }
     if let Some(values) = fields_after_prefix(trimmed, "+QUIMSLOT:") {
-        return Some(ParsedLine::Quimslot(QuimslotResponse { slot: values.first().and_then(|s| s.parse().ok()).unwrap_or(1) }));
+        return Some(ParsedLine::Quimslot(QuimslotResponse {
+            slot: values.first().and_then(|s| s.parse().ok()).unwrap_or(1),
+        }));
     }
     if let Some(values) = fields_after_prefix(trimmed, "+QSPN:") {
         let mut resp = QspnResponse::default();
         if let Some(v) = values.first() {
             let decoded = decode_hex_ucs2(v);
-            resp.fnn = if decoded.is_empty() { v.clone() } else { decoded };
+            resp.fnn = if decoded.is_empty() {
+                v.clone()
+            } else {
+                decoded
+            };
         }
-        if let Some(v) = values.get(1) { resp.snn = v.clone(); }
-        if let Some(v) = values.get(2) { resp.spn = v.clone(); }
-        if let Some(v) = values.get(3) { resp.alphabet = v.clone(); }
+        if let Some(v) = values.get(1) {
+            resp.snn = v.clone();
+        }
+        if let Some(v) = values.get(2) {
+            resp.spn = v.clone();
+        }
+        if let Some(v) = values.get(3) {
+            resp.alphabet = v.clone();
+        }
         return Some(ParsedLine::Qspn(resp));
     }
     if let Some(values) = fields_after_prefix(trimmed, "+COPS:") {
@@ -124,7 +138,9 @@ pub fn parse_single_line(line: &str) -> Option<ParsedLine> {
             h_comp: values.get(5).cloned().unwrap_or_default(),
         }));
     }
-    if let Some(values) = fields_after_prefix(trimmed, "+QGDNRCNT:").or_else(|| fields_after_prefix(trimmed, "+QGDAT:")) {
+    if let Some(values) = fields_after_prefix(trimmed, "+QGDNRCNT:")
+        .or_else(|| fields_after_prefix(trimmed, "+QGDAT:"))
+    {
         return Some(ParsedLine::TrafficStats(TrafficStats {
             tx_bytes: values.first().and_then(|s| s.parse().ok()).unwrap_or(0),
             rx_bytes: values.get(1).and_then(|s| s.parse().ok()).unwrap_or(0),
@@ -263,15 +279,17 @@ pub fn parse_single_line(line: &str) -> Option<ParsedLine> {
         }
     }
     if let Some(values) = fields_after_prefix(trimmed, "+QCAINFO:") {
-        let mut entry = QcainfoEntry::default();
         // RM500Q/RM502Q 部分固件返回小写 "pcc" / "scc"，统一归一化为大写
-        entry.component = values
-            .first()
-            .map(|s| s.to_ascii_uppercase())
-            .unwrap_or_default();
-        entry.earfcn = values.get(1).cloned().unwrap_or_default();
-        entry.bandwidth = values.get(2).cloned().unwrap_or_default();
-        entry.band = values.get(3).cloned().unwrap_or_default();
+        let mut entry = QcainfoEntry {
+            component: values
+                .first()
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_default(),
+            earfcn: values.get(1).cloned().unwrap_or_default(),
+            bandwidth: values.get(2).cloned().unwrap_or_default(),
+            band: values.get(3).cloned().unwrap_or_default(),
+            ..Default::default()
+        };
         if entry.component == "SCC" || values.len() >= 6 {
             // SCC 与 LTE 完整 PCC（10 字段）在 index 4 处为 state，真正 PCI 位于 index 5
             entry.scc_idx = values.get(4).cloned();
@@ -286,13 +304,19 @@ pub fn parse_single_line(line: &str) -> Option<ParsedLine> {
         return Some(ParsedLine::Qcainfo(entry));
     }
     if let Some(values) = fields_after_prefix(trimmed, "+CNUM:") {
-        return Some(ParsedLine::Cnum(CnumResponse { number: values.get(1).cloned().unwrap_or_default() }));
+        return Some(ParsedLine::Cnum(CnumResponse {
+            number: values.get(1).cloned().unwrap_or_default(),
+        }));
     }
     if let Some(values) = fields_after_prefix(trimmed, "+QCCID:") {
-        return Some(ParsedLine::Qccid(values.into_iter().next().unwrap_or_default()));
+        return Some(ParsedLine::Qccid(
+            values.into_iter().next().unwrap_or_default(),
+        ));
     }
     if let Some(values) = fields_after_prefix(trimmed, "+CIMI:") {
-        return Some(ParsedLine::Cimi(values.into_iter().next().unwrap_or_default()));
+        return Some(ParsedLine::Cimi(
+            values.into_iter().next().unwrap_or_default(),
+        ));
     }
     if let Some(values) = fields_after_prefix(trimmed, "+QTEMP:") {
         return Some(ParsedLine::Qtemp(QtempResponse {
@@ -300,46 +324,52 @@ pub fn parse_single_line(line: &str) -> Option<ParsedLine> {
             temperature: values.get(1).and_then(|v| v.parse::<f64>().ok()),
         }));
     }
-    if let Some(values) = fields_after_prefix(trimmed, "+QMBNCFG:") {
-        if values.first().map(String::as_str) == Some("List") {
-            // 兼容多种 List 行格式（不同固件字段数量/顺序不同）：
-            //   A) +QMBNCFG: "List",<index>,<state>,"<name>"
-            //   B) +QMBNCFG: "List",<index>,"<name>",<state>
-            //   C) +QMBNCFG: "List",<index>,<state>,<status>,"<name>",<version>,<date>（实测 RM520N）
-            // 判定规则：
-            //   - 字段数≥5 且第 3 字段（state 之后）仍为纯数字 → 格式 C，name 在第 4 字段；
-            //   - 否则第 2 字段为纯数字 → 格式 A（name 在末位）；否则 → 格式 B。
-            if values.len() >= 5
-                && values.get(3).map(|v| v.parse::<u32>().is_ok()).unwrap_or(false)
-            {
-                let name = values.get(4).cloned().unwrap_or_default();
-                if !name.is_empty() {
-                    let index = values.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let state = values.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    return Some(ParsedLine::Qmbncfg(QmbncfgEntry { index, state, name }));
-                }
-                return None;
+    if let Some(values) = fields_after_prefix(trimmed, "+QMBNCFG:")
+        && values.first().map(String::as_str) == Some("List")
+    {
+        // 兼容多种 List 行格式（不同固件字段数量/顺序不同）：
+        //   A) +QMBNCFG: "List",<index>,<state>,"<name>"
+        //   B) +QMBNCFG: "List",<index>,"<name>",<state>
+        //   C) +QMBNCFG: "List",<index>,<state>,<status>,"<name>",<version>,<date>（实测 RM520N）
+        // 判定规则：
+        //   - 字段数≥5 且第 3 字段（state 之后）仍为纯数字 → 格式 C，name 在第 4 字段；
+        //   - 否则第 2 字段为纯数字 → 格式 A（name 在末位）；否则 → 格式 B。
+        if values.len() >= 5
+            && values
+                .get(3)
+                .map(|v| v.parse::<u32>().is_ok())
+                .unwrap_or(false)
+        {
+            let name = values.get(4).cloned().unwrap_or_default();
+            if !name.is_empty() {
+                let index = values.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let state = values.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                return Some(ParsedLine::Qmbncfg(QmbncfgEntry { index, state, name }));
             }
-            if values.get(2).map(|v| v.parse::<u32>().is_ok()).unwrap_or(false) {
-                let name = values.get(3).cloned().unwrap_or_default();
-                if !name.is_empty() {
-                    let index = values.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let state = values.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    return Some(ParsedLine::Qmbncfg(QmbncfgEntry { index, state, name }));
-                }
-                return None;
-            } else {
-                let name = values.get(2).cloned().unwrap_or_default();
-                if !name.is_empty() {
-                    let index = values.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let state = values.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    return Some(ParsedLine::Qmbncfg(QmbncfgEntry { index, state, name }));
-                }
-                return None;
+            return None;
+        }
+        if values
+            .get(2)
+            .map(|v| v.parse::<u32>().is_ok())
+            .unwrap_or(false)
+        {
+            let name = values.get(3).cloned().unwrap_or_default();
+            if !name.is_empty() {
+                let index = values.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let state = values.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                return Some(ParsedLine::Qmbncfg(QmbncfgEntry { index, state, name }));
             }
+            return None;
+        } else {
+            let name = values.get(2).cloned().unwrap_or_default();
+            if !name.is_empty() {
+                let index = values.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let state = values.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+                return Some(ParsedLine::Qmbncfg(QmbncfgEntry { index, state, name }));
+            }
+            return None;
         }
     }
 
     Some(ParsedLine::Other(trimmed.to_string()))
 }
-

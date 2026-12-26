@@ -3,6 +3,7 @@
 use super::{ParsedLine, parse_single_line};
 use crate::at::response::{QcainfoEntry, QengNeighbourCell, QengServingCell};
 
+/// 将移远 5G NR 频宽索引代码转换为实际 MHz 数
 pub(super) fn decode_nr_bandwidth(code: i32) -> f64 {
     match code {
         0 => 5.0,
@@ -47,8 +48,6 @@ pub(super) fn decode_lte_bandwidth(code: i32) -> f64 {
     }
 }
 
-/// Parse a single line of AT response using prefix matching + AT CSV field split.
-
 /// Write accumulated carrier aggregation info (bands, bandwidth, earfcn, pci) to telemetry.
 fn set_carrier_telemetry(
     bands: &[String],
@@ -65,7 +64,12 @@ fn set_carrier_telemetry(
     if !bw_parts.is_empty() {
         let prefix = if is_nr { "NR " } else { "" };
         telemetry.bandwidth = if bw_parts.len() > 1 {
-            Some(format!("{}{} MHz ({})", prefix, total_bw, bw_parts.join("+")))
+            Some(format!(
+                "{}{} MHz ({})",
+                prefix,
+                total_bw,
+                bw_parts.join("+")
+            ))
         } else {
             Some(format!("{}{} MHz", prefix, total_bw))
         };
@@ -156,12 +160,14 @@ pub fn parse_qeng(qeng_res: &str, telemetry: &mut crate::actor::telemetry::Telem
     let rsrq_pct = ((rsrq + 20) as f32 / 17.0 * 100.0).clamp(0.0, 100.0) as i32;
     let sinr_pct = ((sinr + 20) as f32 / 50.0 * 100.0).clamp(0.0, 100.0) as i32;
 
-    telemetry.assessment = Some(if rsrp > -80 && sinr > 20 {
-        "Excellent"
-    } else {
-        "Good"
-    }
-    .to_string());
+    telemetry.assessment = Some(
+        if rsrp > -80 && sinr > 20 {
+            "Excellent"
+        } else {
+            "Good"
+        }
+        .to_string(),
+    );
 
     telemetry.ss_rsrp = Some(format!("{} / {}%", rsrp, rsrp_pct));
     telemetry.ss_rsrq = Some(format!("{} / {}%", rsrq, rsrq_pct));
@@ -188,7 +194,11 @@ pub fn parse_qeng(qeng_res: &str, telemetry: &mut crate::actor::telemetry::Telem
             }
         }
         if let Ok(code) = cell.bandwidth.parse::<i32>() {
-            let actual_bw = if is_nr { decode_nr_bandwidth(code) } else { decode_lte_bandwidth(code) };
+            let actual_bw = if is_nr {
+                decode_nr_bandwidth(code)
+            } else {
+                decode_lte_bandwidth(code)
+            };
             total_bw += actual_bw;
             bw_parts.push(actual_bw.to_string());
         }
@@ -202,7 +212,9 @@ pub fn parse_qeng(qeng_res: &str, telemetry: &mut crate::actor::telemetry::Telem
 
     // 带宽前缀由主载波（PCC）制式决定，不可写死为 NR
     let is_nr_pcc = pcc.rat.contains("NR5G");
-    set_carrier_telemetry(&bands, &bw_parts, total_bw, &earfcns, &pcis, is_nr_pcc, telemetry);
+    set_carrier_telemetry(
+        &bands, &bw_parts, total_bw, &earfcns, &pcis, is_nr_pcc, telemetry,
+    );
 }
 
 /// Parse +QCAINFO response and populate TelemetryData
@@ -237,7 +249,11 @@ pub fn parse_qcainfo(qca_res: &str, telemetry: &mut crate::actor::telemetry::Tel
         let band_upper = entry.band.trim().to_ascii_uppercase();
         let is_nr = band_upper.starts_with("NR5G");
         if let Ok(code) = entry.bandwidth.parse::<i32>() {
-            let actual_bw = if is_nr { decode_nr_bandwidth(code) } else { decode_lte_bandwidth(code) };
+            let actual_bw = if is_nr {
+                decode_nr_bandwidth(code)
+            } else {
+                decode_lte_bandwidth(code)
+            };
             total_bw += actual_bw;
             bw_parts.push(actual_bw.to_string());
         }
@@ -263,14 +279,19 @@ pub fn parse_qcainfo(qca_res: &str, telemetry: &mut crate::actor::telemetry::Tel
     let is_nr_agg = entries
         .iter()
         .any(|e| e.band.trim().to_ascii_uppercase().starts_with("NR5G"));
-    set_carrier_telemetry(&bands, &bw_parts, total_bw, &earfcns, &pcis, is_nr_agg, telemetry);
+    set_carrier_telemetry(
+        &bands, &bw_parts, total_bw, &earfcns, &pcis, is_nr_agg, telemetry,
+    );
 
-    crate::logger::push_log("INFO", "QCAINFO", &format!(
-        "QCAINFO parsed: bands={:?} bw={:?} earfcn={:?} pci={:?}",
-        telemetry.bands, telemetry.bandwidth, telemetry.earfcn, telemetry.pci
-    ));
+    crate::logger::push_log(
+        "INFO",
+        "QCAINFO",
+        &format!(
+            "QCAINFO parsed: bands={:?} bw={:?} earfcn={:?} pci={:?}",
+            telemetry.bands, telemetry.bandwidth, telemetry.earfcn, telemetry.pci
+        ),
+    );
 }
-
 
 /// Parse +QENG: "neighbourcell" response and return a list of neighbour cells
 pub fn parse_qeng_neighbour(raw: &str) -> Vec<QengNeighbourCell> {
@@ -284,4 +305,3 @@ pub fn parse_qeng_neighbour(raw: &str) -> Vec<QengNeighbourCell> {
         })
         .collect()
 }
-

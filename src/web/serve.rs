@@ -20,7 +20,9 @@ pub async fn serve_web(app: Router, config: &AppConfig, device_name: &str, state
     // 纯 HTTP 模式
     if !config.enable_https {
         state.enable_https.store(false, Ordering::Release);
-        let listener = tokio::net::TcpListener::bind(config.http_addr).await.unwrap();
+        let listener = tokio::net::TcpListener::bind(config.http_addr)
+            .await
+            .unwrap();
         push_log(
             "INFO",
             "System",
@@ -43,11 +45,16 @@ pub async fn serve_web(app: Router, config: &AppConfig, device_name: &str, state
             );
             // 尽早切换：此后签发的登录 Cookie 不得再带 Secure，否则浏览器丢弃导致登录死循环
             state.enable_https.store(false, Ordering::Release);
-            let listener = tokio::net::TcpListener::bind(config.http_addr).await.unwrap();
+            let listener = tokio::net::TcpListener::bind(config.http_addr)
+                .await
+                .unwrap();
             push_log(
                 "INFO",
                 "System",
-                &format!("{} WebUI 服务已在 http://{} 监听", device_name, config.http_addr),
+                &format!(
+                    "{} WebUI 服务已在 http://{} 监听",
+                    device_name, config.http_addr
+                ),
             );
             axum::serve(listener, app).await.unwrap();
             return;

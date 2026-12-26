@@ -1,4 +1,4 @@
-/// Utility functions for AT response processing
+//! Utility functions for AT response processing
 
 /// Decode UCS2 hex-encoded string (e.g. "4E2D56FD79FB52A8" -> "中国联通")
 ///
@@ -9,7 +9,8 @@
 /// 解读，`1234` 会变成 U+1234（ሴ）之类的生僻字符。因此这里要求整串至少含有
 /// 一个真正的 UCS2 特征字符：CJK/全角等宽字符，或 UCS2 下的 ASCII（高字节 0x00）。
 pub fn decode_hex_ucs2(hex: &str) -> String {
-    if hex.is_empty() || hex.len() % 4 != 0 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    if hex.is_empty() || !hex.len().is_multiple_of(4) || !hex.chars().all(|c| c.is_ascii_hexdigit())
+    {
         return String::new();
     }
 
@@ -48,22 +49,8 @@ pub fn decode_hex_ucs2(hex: &str) -> String {
         return String::new();
     }
 
-    let mut bytes = Vec::with_capacity(codes.len() * 3);
-    for code in codes {
-        match code {
-            0x0000..=0x007F => bytes.push(code as u8),
-            0x0080..=0x07FF => {
-                bytes.push(0xC0 | (code >> 6) as u8);
-                bytes.push(0x80 | (code & 0x3F) as u8);
-            }
-            _ => {
-                bytes.push(0xE0 | (code >> 12) as u8);
-                bytes.push(0x80 | ((code >> 6) & 0x3F) as u8);
-                bytes.push(0x80 | (code & 0x3F) as u8);
-            }
-        }
-    }
-    String::from_utf8(bytes).unwrap_or_default()
+    // 使用标准 UTF-16 解码，完整支持 BMP 与代理对（如 Emoji）
+    String::from_utf16(&codes).unwrap_or_default()
 }
 
 /// Format bytes into human-readable string (KB / MB / GB)
@@ -161,8 +148,10 @@ pub fn normalize_at_command(cmd: &str) -> String {
     if trimmed.is_empty() {
         return trimmed.to_string();
     }
-    if trimmed.starts_with("AT") || trimmed.starts_with("at")
-        || trimmed == "A/" || trimmed == "a/"
+    if trimmed
+        .get(..2)
+        .is_some_and(|p| p.eq_ignore_ascii_case("AT"))
+        || trimmed.eq_ignore_ascii_case("A/")
         || trimmed == "+++"
     {
         trimmed.to_string()
@@ -185,7 +174,7 @@ pub fn decode_cmgl_body(response: &str) -> String {
     let mut in_body = false;
 
     for line in response.lines() {
-        if line.starts_with("+CMGL:") {
+        if line.trim_start().starts_with("+CMGL:") {
             in_body = true;
             // 发件人号码：read_sms_list 已设置 AT+CSCS="GSM"，号码始终为 ASCII 格式
             // 无需（也不应）尝试 UCS2 Hex 解码，否则纯数字号码（如 1065896652051001）

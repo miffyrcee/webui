@@ -15,7 +15,9 @@ pub use self::handlers::{handle_at_request, handle_channel_req};
 use self::telemetry::{GlobalTelemetry, serialize_global};
 use crate::backend::HardwareBackend;
 use crate::logger::push_log;
-use crate::sys::{CpuSnapshot, get_cpu_usage, get_memory_usage, get_soc_temperature, get_uptime_mins};
+use crate::sys::{
+    CpuSnapshot, get_cpu_usage, get_memory_usage, get_soc_temperature, get_uptime_mins,
+};
 use crate::web::state::AppState;
 
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
@@ -74,18 +76,24 @@ pub async fn hardware_task(
                     let telemetry_dead = telemetry.sim_status.is_none()
                         && telemetry.network_mode.is_none()
                         && telemetry.signal_percentage.is_none()
-                        && telemetry.ipv4.is_none();
+                        && telemetry.ipv4.is_none()
+                        && telemetry.ipv6.is_none();
                     consecutive_failures = if telemetry_dead { consecutive_failures + 1 } else { 0 };
 
                     if telemetry.temperature.is_none() {
                         telemetry.temperature = get_soc_temperature();
                     }
 
-                    telemetry.internet_connection = Some(if telemetry.ipv4.is_some() {
-                        "Connected".to_string()
-                    } else {
-                        "Disconnected".to_string()
-                    });
+                    if telemetry.internet_connection.is_none() {
+                        telemetry.internet_connection = Some(
+                            if telemetry.ipv4.is_some() || telemetry.ipv6.is_some() {
+                                "Connected"
+                            } else {
+                                "Disconnected"
+                            }
+                            .to_string(),
+                        );
+                    }
 
                     let uptime_mins = get_uptime_mins();
                     let cpu_usage = get_cpu_usage(&mut prev_cpu);
@@ -101,17 +109,18 @@ pub async fn hardware_task(
                         let prov = current.network_provider.clone();
                         let apn_val = current.apn.clone();
                         drop(current);
-                        let mut g = GlobalTelemetry::default();
-                        g.firmware_version = fw;
-                        g.active_sim = sim;
-                        g.network_provider = prov;
-                        g.apn = apn_val;
-                        g.internet_connection = Some("Disconnected".to_string());
-                        g.uptime = Some(format!("{} minutes", uptime_mins));
-                        g.cpu_usage = cpu_usage;
-                        g.memory_usage = memory_usage;
-                        g.updated = Some(updated_str);
-                        g
+                        GlobalTelemetry {
+                            firmware_version: fw,
+                            active_sim: sim,
+                            network_provider: prov,
+                            apn: apn_val,
+                            internet_connection: Some("Disconnected".to_string()),
+                            uptime: Some(format!("{} minutes", uptime_mins)),
+                            cpu_usage,
+                            memory_usage,
+                            updated: Some(updated_str),
+                            ..Default::default()
+                        }
                     } else {
                         let current = state.telemetry_rx.borrow();
                         let g = GlobalTelemetry::from_telemetry_and_global(

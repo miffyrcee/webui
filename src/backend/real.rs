@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use super::validation::strip_band_from_list;
+pub use super::validation::{build_cell_lock_commands, validate_sim_slot, validate_usb_net_mode};
 use crate::actor::action::DiagnosticType;
 use crate::actor::telemetry::TelemetryData;
 use crate::at::{
@@ -20,10 +22,6 @@ use crate::backend::process::{
     send_sms_command_inner,
 };
 use crate::backend::{DeviceInfoData, HardwareBackend};
-use super::validation::strip_band_from_list;
-pub use super::validation::{
-    build_cell_lock_commands, validate_sim_slot, validate_usb_net_mode,
-};
 use crate::device::{self, DeviceId, DeviceProfile};
 use crate::logger::push_log;
 
@@ -57,10 +55,17 @@ impl RealBackend {
                 push_log(
                     "WARN",
                     "Device",
-                    &format!("AT+CGMM ({}) 未命中已知模组，尝试通过 AT+CGMR 回退识别...", label),
+                    &format!(
+                        "AT+CGMM ({}) 未命中已知模组，尝试通过 AT+CGMR 回退识别...",
+                        label
+                    ),
                 );
             } else {
-                push_log("WARN", "Device", "AT+CGMM 无响应，尝试通过 AT+CGMR 回退识别...");
+                push_log(
+                    "WARN",
+                    "Device",
+                    "AT+CGMM 无响应，尝试通过 AT+CGMR 回退识别...",
+                );
             }
 
             // 回退到 AT+CGMR（如 RM502QAEAAR11A04M4G 同样含模组型号前缀）
@@ -116,6 +121,9 @@ impl HardwareBackend for RealBackend {
         let apn = sanitize_at_param(apn);
         let user = sanitize_at_param(user);
         let pass = sanitize_at_param(pass);
+        if auth_type > 3 {
+            return Err(format!("无效的 APN 鉴权方式 (0~3): {}", auth_type));
+        }
         send_at_command_inner(
             &self.serial_path,
             &format!("AT+CGDCONT=1,\"IPV4V6\",\"{}\"", apn),
@@ -144,7 +152,10 @@ impl HardwareBackend for RealBackend {
                 "wcdma" => "AT^SYSCFGEX=\"02\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
                 "auto" => "AT^SYSCFGEX=\"00\",3FFFFFFF,1,2,7FFFFFFFFFFFFFFF,,",
                 "disable_sa" | "disable_nsa" | "enable_all_5g" => {
-                    return Err("MT5700M 请使用 5G/4G 选网模式，不支持 Quectel nr5g_disable_mode 指令".to_string());
+                    return Err(
+                        "MT5700M 请使用 5G/4G 选网模式，不支持 Quectel nr5g_disable_mode 指令"
+                            .to_string(),
+                    );
                 }
                 _ => return Err(format!("不支持的网络模式参数: {}", mode)),
             }
@@ -422,6 +433,13 @@ impl HardwareBackend for RealBackend {
         }
         let sanitized = sanitize_at_param(bands);
         let is_reset_all = sanitized.is_empty() || sanitized.eq_ignore_ascii_case("all");
+        if !is_reset_all
+            && !sanitized
+                .split(':')
+                .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Err(format!("无效的频段列表格式: {}", sanitized));
+        }
 
         if is_nr5g {
             let b = if is_reset_all {
@@ -438,35 +456,44 @@ impl HardwareBackend for RealBackend {
             let mut nsa_res = send_at_command_inner(&self.serial_path, &nsa_cmd).await;
 
             // 部分早期 RM502Q-AE 固件 NV 未开放 n25，恢复全频段若报错则自动剔除 n25 回退重试
-            if is_reset_all && (sa_res.is_err() || nsa_res.is_err()) {
-                if let Some(fallback_b) = strip_band_from_list(&b, "25") {
-                    if sa_res.is_err() {
-                        push_log("WARN", "Band", "nr5g_band 恢复失败，剔除 n25 后重试");
-                        sa_res = send_at_command_inner(
-                            &self.serial_path,
-                            &format!("AT+QNWPREFCFG=\"nr5g_band\",{}", fallback_b),
-                        )
-                        .await;
-                    }
-                    if nsa_res.is_err() {
-                        push_log("WARN", "Band", "nsa_nr5g_band 恢复失败，剔除 n25 后重试");
-                        nsa_res = send_at_command_inner(
-                            &self.serial_path,
-                            &format!("AT+QNWPREFCFG=\"nsa_nr5g_band\",{}", fallback_b),
-                        )
-                        .await;
-                    }
+            if is_reset_all
+                && (sa_res.is_err() || nsa_res.is_err())
+                && let Some(fallback_b) = strip_band_from_list(&b, "25")
+            {
+                if sa_res.is_err() {
+                    push_log("WARN", "Band", "nr5g_band 恢复失败，剔除 n25 后重试");
+                    sa_res = send_at_command_inner(
+                        &self.serial_path,
+                        &format!("AT+QNWPREFCFG=\"nr5g_band\",{}", fallback_b),
+                    )
+                    .await;
+                }
+                if nsa_res.is_err() {
+                    push_log("WARN", "Band", "nsa_nr5g_band 恢复失败，剔除 n25 后重试");
+                    nsa_res = send_at_command_inner(
+                        &self.serial_path,
+                        &format!("AT+QNWPREFCFG=\"nsa_nr5g_band\",{}", fallback_b),
+                    )
+                    .await;
                 }
             }
 
             match (sa_res, nsa_res) {
                 (Ok(r), Ok(_)) => Ok(r),
                 (Ok(_), Err(e)) => {
-                    push_log("WARN", "Band", &format!("nr5g_band 成功，nsa_nr5g_band 未生效: {}", e));
+                    push_log(
+                        "WARN",
+                        "Band",
+                        &format!("nr5g_band 成功，nsa_nr5g_band 未生效: {}", e),
+                    );
                     Ok("SA 频段已应用（NSA 频段未全部支持）".to_string())
                 }
                 (Err(e), Ok(_)) => {
-                    push_log("WARN", "Band", &format!("nsa_nr5g_band 成功，nr5g_band 未生效: {}", e));
+                    push_log(
+                        "WARN",
+                        "Band",
+                        &format!("nsa_nr5g_band 成功，nr5g_band 未生效: {}", e),
+                    );
                     Ok("NSA 频段已应用（SA 频段未全部支持）".to_string())
                 }
                 (Err(e1), Err(e2)) => Err(format!("5G 频段设置失败: SA({}) / NSA({})", e1, e2)),
@@ -482,15 +509,13 @@ impl HardwareBackend for RealBackend {
                 Ok(r) => Ok(r),
                 Err(err) => {
                     // 部分 RM502Q-AE 固件/MBN 未开放 LAA B46，恢复全频段若报错则自动剔除 B46 重试
-                    if is_reset_all {
-                        if let Some(fallback_b) = strip_band_from_list(&b, "46") {
-                            push_log("WARN", "Band", "lte_band 恢复失败，剔除 B46 (LAA) 后重试");
-                            return send_at_command_inner(
-                                &self.serial_path,
-                                &format!("AT+QNWPREFCFG=\"lte_band\",{}", fallback_b),
-                            )
-                            .await;
-                        }
+                    if is_reset_all && let Some(fallback_b) = strip_band_from_list(&b, "46") {
+                        push_log("WARN", "Band", "lte_band 恢复失败，剔除 B46 (LAA) 后重试");
+                        return send_at_command_inner(
+                            &self.serial_path,
+                            &format!("AT+QNWPREFCFG=\"lte_band\",{}", fallback_b),
+                        )
+                        .await;
                     }
                     Err(err)
                 }
@@ -518,7 +543,10 @@ impl HardwareBackend for RealBackend {
                     push_log(
                         "WARN",
                         "CellLock",
-                        &format!("{} 执行失败 ({})，尝试兼容指令 {}", primary_cmd, first_err, fb),
+                        &format!(
+                            "{} 执行失败 ({})，尝试兼容指令 {}",
+                            primary_cmd, first_err, fb
+                        ),
                     );
                     send_at_command_inner(&self.serial_path, &fb).await
                 } else {
@@ -529,15 +557,27 @@ impl HardwareBackend for RealBackend {
     }
 
     async fn get_diagnostics(&self, diag: &DiagnosticType) -> Result<String, String> {
+        if self.profile.is_mt5700() {
+            return match diag {
+                DiagnosticType::Neighbour => {
+                    send_at_command_inner(&self.serial_path, "AT^MONNC").await
+                }
+                DiagnosticType::Qlts => send_at_command_inner(&self.serial_path, "AT+CCLK?").await,
+                DiagnosticType::MbnList | DiagnosticType::AutoSelQuery => {
+                    Err("MT5700M 不支持 Quectel MBN 配置查询".to_string())
+                }
+            };
+        }
         match diag {
             DiagnosticType::Neighbour => {
                 send_at_command_inner(&self.serial_path, "AT+QENG=\"neighbourcell\"").await
             }
-            DiagnosticType::Qlts => match send_at_command_inner(&self.serial_path, "AT+QLTS=2").await
-            {
-                Ok(res) => Ok(res),
-                Err(_) => send_at_command_inner(&self.serial_path, "AT+QLTS").await,
-            },
+            DiagnosticType::Qlts => {
+                match send_at_command_inner(&self.serial_path, "AT+QLTS=2").await {
+                    Ok(res) => Ok(res),
+                    Err(_) => send_at_command_inner(&self.serial_path, "AT+QLTS").await,
+                }
+            }
             DiagnosticType::MbnList => {
                 send_at_command_inner(&self.serial_path, "AT+QMBNCFG=\"List\"").await
             }
@@ -553,13 +593,13 @@ impl HardwareBackend for RealBackend {
         if let Ok(cgpaddr_resp) = send_at_command_inner(&self.serial_path, "AT+CGPADDR").await {
             parse_cgpaddr(&cgpaddr_resp, &mut telemetry);
         }
-        if let Ok(cpin_resp) = send_at_command_inner(&self.serial_path, "AT+CPIN?").await {
-            if let Some(status) = cpin_resp.lines().find_map(|l| match parse_single_line(l) {
+        if let Ok(cpin_resp) = send_at_command_inner(&self.serial_path, "AT+CPIN?").await
+            && let Some(status) = cpin_resp.lines().find_map(|l| match parse_single_line(l) {
                 Some(ParsedLine::Cpin(cpin)) if !cpin.status.is_empty() => Some(cpin.status),
                 _ => None,
-            }) {
-                telemetry.sim_status = Some(status);
-            }
+            })
+        {
+            telemetry.sim_status = Some(status);
         }
 
         if self.profile.is_mt5700() {
@@ -572,12 +612,17 @@ impl HardwareBackend for RealBackend {
             if let Ok(temp_resp) = send_at_command_inner(&self.serial_path, "AT^CHIPTEMP?").await {
                 telemetry.temperature = parse_chiptemp(&temp_resp);
             }
-            if let Ok(ndis_resp) = send_at_command_inner(&self.serial_path, "AT^NDISSTATQRY?").await {
-                if let Some(connected) = parse_ndisstatqry(&ndis_resp) {
-                    telemetry.internet_connection = Some(
-                        if connected { "Connected" } else { "Disconnected" }.to_string(),
-                    );
-                }
+            if let Ok(ndis_resp) = send_at_command_inner(&self.serial_path, "AT^NDISSTATQRY?").await
+                && let Some(connected) = parse_ndisstatqry(&ndis_resp)
+            {
+                telemetry.internet_connection = Some(
+                    if connected {
+                        "Connected"
+                    } else {
+                        "Disconnected"
+                    }
+                    .to_string(),
+                );
             }
             if let Ok(flow_resp) = send_at_command_inner(&self.serial_path, "AT^DSFLOWQRY").await {
                 telemetry.traffic_stats = parse_dsflowqry(&flow_resp);
@@ -593,39 +638,32 @@ impl HardwareBackend for RealBackend {
         if let Ok(qcainfo_resp) = send_at_command_inner(&self.serial_path, "AT+QCAINFO").await {
             parse_qcainfo(&qcainfo_resp, &mut telemetry);
         }
-        if let Ok(qtemp_resp) = send_at_command_inner(&self.serial_path, "AT+QTEMP").await {
-            if let Some(temp) = parse_qtemp_temperature(&qtemp_resp) {
-                telemetry.temperature = Some(temp);
-            }
+        if let Ok(qtemp_resp) = send_at_command_inner(&self.serial_path, "AT+QTEMP").await
+            && let Some(temp) = parse_qtemp_temperature(&qtemp_resp)
+        {
+            telemetry.temperature = Some(temp);
+        }
+
+        fn parse_traffic_stats(raw: &str) -> Option<String> {
+            raw.lines().find_map(|l| match parse_single_line(l) {
+                Some(ParsedLine::TrafficStats(stats)) => Some(format!(
+                    "TX {} / RX {}",
+                    format_bytes(stats.tx_bytes),
+                    format_bytes(stats.rx_bytes)
+                )),
+                _ => None,
+            })
         }
 
         telemetry.traffic_stats = send_at_command_inner(&self.serial_path, "AT+QGDNRCNT?")
             .await
             .ok()
-            .and_then(|r| {
-                r.lines().find_map(|l| match parse_single_line(l) {
-                    Some(ParsedLine::TrafficStats(stats)) => Some(format!(
-                        "TX {} / RX {}",
-                        format_bytes(stats.tx_bytes),
-                        format_bytes(stats.rx_bytes)
-                    )),
-                    _ => None,
-                })
-            });
+            .and_then(|r| parse_traffic_stats(&r));
         if telemetry.traffic_stats.is_none() {
             telemetry.traffic_stats = send_at_command_inner(&self.serial_path, "AT+QGDAT?")
                 .await
                 .ok()
-                .and_then(|r| {
-                    r.lines().find_map(|l| match parse_single_line(l) {
-                        Some(ParsedLine::TrafficStats(stats)) => Some(format!(
-                            "TX {} / RX {}",
-                            format_bytes(stats.tx_bytes),
-                            format_bytes(stats.rx_bytes)
-                        )),
-                        _ => None,
-                    })
-                });
+                .and_then(|r| parse_traffic_stats(&r));
         }
 
         telemetry
@@ -641,13 +679,13 @@ impl HardwareBackend for RealBackend {
 
         push_log("INFO", "System", "[2/4] 获取 SIM 槽位 (AT+QUIMSLOT?)...");
         let mut active_sim = String::new();
-        if let Ok(resp) = send_at_command_inner(&self.serial_path, "AT+QUIMSLOT?").await {
-            if let Some(slot_name) = resp.lines().find_map(|l| match parse_single_line(l) {
+        if let Ok(resp) = send_at_command_inner(&self.serial_path, "AT+QUIMSLOT?").await
+            && let Some(slot_name) = resp.lines().find_map(|l| match parse_single_line(l) {
                 Some(ParsedLine::Quimslot(slot_resp)) => Some(format!("SIM {}", slot_resp.slot)),
                 _ => None,
-            }) {
-                active_sim = slot_name;
-            }
+            })
+        {
+            active_sim = slot_name;
         }
         if active_sim.is_empty() {
             // 单卡槽模组（如 RM502Q-AE）部分固件不响应 AT+QUIMSLOT?，默认归位到 SIM 1
@@ -676,10 +714,10 @@ impl HardwareBackend for RealBackend {
                 apn = entry.apn.clone();
             }
 
-            if apn.is_empty() {
-                if let Some(entry) = cgdcont_entries.first() {
-                    apn = entry.apn.clone();
-                }
+            if apn.is_empty()
+                && let Some(entry) = cgdcont_entries.first()
+            {
+                apn = entry.apn.clone();
             }
         }
         if apn.is_empty() {
@@ -760,6 +798,9 @@ impl HardwareBackend for RealBackend {
     }
 
     async fn get_mbn_list(&self) -> Result<Vec<serde_json::Value>, String> {
+        if self.profile.is_mt5700() {
+            return Err("MT5700M 不支持 Quectel MBN 列表查询".to_string());
+        }
         let resp = send_at_command_inner(&self.serial_path, "AT+QMBNCFG=\"List\"").await?;
         let entries: Vec<serde_json::Value> = resp
             .lines()
@@ -778,6 +819,9 @@ impl HardwareBackend for RealBackend {
     }
 
     async fn set_mbn(&self, name: &str) -> Result<String, String> {
+        if self.profile.is_mt5700() {
+            return Err("MT5700M 不支持 Quectel MBN 切换".to_string());
+        }
         let name = sanitize_at_param(name);
         if name.is_empty() {
             return Err("MBN 名称不能为空".to_string());
@@ -789,4 +833,3 @@ impl HardwareBackend for RealBackend {
         .await
     }
 }
-

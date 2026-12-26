@@ -65,14 +65,35 @@ impl HardwareBackend for MockBackend {
     }
 
     async fn read_device_info(&self) -> DeviceInfoData {
+        let profile = self.device_profile();
+        let (mfr, model, fw, mod_type) = match profile.id {
+            crate::device::DeviceId::Mt5700 => (
+                "TD TECH (MOCK)",
+                "MT5700M-CN (MOCK)",
+                "MT5700M-CN-V100R001 (MOCK)",
+                "MT5700M (MOCK)",
+            ),
+            crate::device::DeviceId::Rm502q => (
+                "QUECTEL (MOCK)",
+                "RM502Q-AE (MOCK)",
+                "RM502QAEAAR11A04M4G (MOCK)",
+                "RM502Q-AE (MOCK)",
+            ),
+            _ => (
+                "QUECTEL (MOCK)",
+                "RM520N-GL (MOCK)",
+                "RM520NGLAAR01A01M4G (MOCK)",
+                "RM520N (MOCK)",
+            ),
+        };
         DeviceInfoData {
-            manufacturer: "QUECTEL (MOCK)".to_string(),
-            model: "RM520N-GL (MOCK)".to_string(),
-            firmware: "RM520NGLAAR01A01M4G (MOCK)".to_string(),
+            manufacturer: mfr.to_string(),
+            model: model.to_string(),
+            firmware: fw.to_string(),
             imei: "861234567890123".to_string(),
             serial: "MOCK-SERIAL-001".to_string(),
             hw_version: "1.0 (MOCK)".to_string(),
-            module_type: "RM520N (MOCK)".to_string(),
+            module_type: mod_type.to_string(),
             sim_status: "READY (MOCK)".to_string(),
             imsi: "460001234567890".to_string(),
             iccid: "89860123456789012345".to_string(),
@@ -80,7 +101,10 @@ impl HardwareBackend for MockBackend {
             net_status: "Registered, home network (MOCK)".to_string(),
             signal_quality: "-85 dBm / 75% (MOCK)".to_string(),
             temperature: "42 °C (MOCK)".to_string(),
-            bands: "NR n78/n41, LTE B1/B3/B5/B8 (MOCK)".to_string(),
+            bands: format!(
+                "NR: {} / LTE: {} (MOCK)",
+                profile.default_nr_bands, profile.default_lte_bands
+            ),
         }
     }
 
@@ -171,11 +195,20 @@ impl HardwareBackend for MockBackend {
 
     async fn get_usb_config(&self) -> Result<serde_json::Value, String> {
         push_log("MOCK", "USB", "Mock: 获取 USB 配置");
+        let profile = self.device_profile();
+        if profile.is_mt5700() {
+            return Ok(serde_json::json!({
+                "usbnet_mode": 0,
+                "usbnet_name": "N/A (MT5700M 不使用 Quectel QCFG) [MOCK]",
+                "usbnet_supported": false,
+                "supported_modes": profile.supported_usb_modes
+            }));
+        }
         Ok(serde_json::json!({
             "usbnet_mode": 1,
             "usbnet_name": "ECM (Linux/Mac免驱) [MOCK]",
             "usbnet_supported": true,
-            "supported_modes": self.device_profile().supported_usb_modes
+            "supported_modes": profile.supported_usb_modes
         }))
     }
 
@@ -202,6 +235,7 @@ impl HardwareBackend for MockBackend {
         push_log("MOCK", "System", "Mock: 获取静态信息");
         let fw = match self.device_profile().id {
             crate::device::DeviceId::Rm502q => "RM502QAEAAR11A04M4G (MOCK)",
+            crate::device::DeviceId::Mt5700 => "MT5700M-CN-V100R001 (MOCK)",
             _ => "RM520NGLAAR01A01M4G (MOCK)",
         };
         (

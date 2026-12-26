@@ -216,3 +216,18 @@ test('constants.js 预设与标签完整性', async () => {
   assert.ok(SPEC_LABELS.imei && SPEC_LABELS.firmwareVersion);
   assert.ok(MODE_NAMES[0] && MODE_NAMES[5]);
 });
+
+test('MT5700M 显式空数组 supported_usb_modes 不可回退为 Quectel 模式', () => {
+  const p = normalizeDeviceProfile({
+    id: 'mt5700',
+    vendor: 'mt5700',
+    name: 'MT5700M / MH5000 Series',
+    badge: 'MT5700M',
+    has_eth_driver: false,
+    dual_sim: false,
+    supported_usb_modes: [],
+  });
+  assert.equal(p.vendor, 'mt5700');
+  assert.deepEqual(p.supported_usb_modes, []);
+  assert.deepEqual(filterUsbModes(p.supported_usb_modes), []);
+});

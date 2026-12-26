@@ -353,6 +353,13 @@ pub async fn handle_at_request(
             }));
         }
         AtAction::SetMbnAutoSel(on) => {
+            if backend.device_profile().is_mt5700() {
+                let _ = req.resp_tx.send(serde_json::json!({
+                    "type": "mbn_set_res",
+                    "data": { "success": false, "msg": "MT5700M 不支持 Quectel MBN AutoSel 指令" }
+                }));
+                return;
+            }
             push_log(
                 "INFO",
                 "Actor",
@@ -372,6 +379,13 @@ pub async fn handle_at_request(
             }));
         }
         AtAction::DeactivateMbn => {
+            if backend.device_profile().is_mt5700() {
+                let _ = req.resp_tx.send(serde_json::json!({
+                    "type": "mbn_set_res",
+                    "data": { "success": false, "msg": "MT5700M 不支持 Quectel MBN 停用指令", "note": "" }
+                }));
+                return;
+            }
             push_log("INFO", "Actor", "停用当前 MBN");
             let res = backend.exec_raw_at("AT+QMBNCFG=\"Deactivate\"").await;
             let ok = !at_exec_failed(&res);
@@ -385,6 +399,20 @@ pub async fn handle_at_request(
             }));
         }
         AtAction::ReadImei => {
+            if backend.device_profile().is_mt5700() {
+                let raw = backend.exec_raw_at("AT+CGSN").await;
+                let imei = crate::backend::extract_first_data_line(&raw)
+                    .filter(|s| s.len() == 15 && s.chars().all(|c| c.is_ascii_digit()));
+                let _ = req.resp_tx.send(serde_json::json!({
+                    "type": "imei_res",
+                    "data": ImeiParseResult {
+                        kind: "read".to_string(),
+                        success: imei.is_some(),
+                        imei,
+                    }
+                }));
+                return;
+            }
             push_log("INFO", "Actor", "读取 IMEI...");
             let raw = backend.exec_raw_at("AT+EGMR=0,7").await;
             let parsed = parse_egmr_response(&raw).unwrap_or(ImeiParseResult {
@@ -397,14 +425,28 @@ pub async fn handle_at_request(
                 .send(serde_json::json!({ "type": "imei_res", "data": parsed }));
         }
         AtAction::WriteImei(imei) => {
+            if backend.device_profile().is_mt5700() {
+                let _ = req.resp_tx.send(serde_json::json!({
+                    "type": "imei_res",
+                    "data": { "kind": "write", "success": false, "imei": null, "msg": "MT5700M 不支持 AT+EGMR 写入 IMEI" }
+                }));
+                return;
+            }
             let imei = sanitize_at_param(&imei);
+            if imei.len() != 15 || !imei.chars().all(|c| c.is_ascii_digit()) {
+                let _ = req.resp_tx.send(serde_json::json!({
+                    "type": "imei_res",
+                    "data": { "kind": "write", "success": false, "imei": null, "msg": "IMEI 必须为 15 位纯数字" }
+                }));
+                return;
+            }
             push_log("INFO", "Actor", &format!("写入 IMEI: {}", imei));
             let raw = backend
                 .exec_raw_at(&format!("AT+EGMR=1,7,\"{}\"", imei))
                 .await;
             let parsed = parse_egmr_response(&raw).unwrap_or_else(|| {
                 // 无回显时模组写入成功仅返回 OK（不含 AT+EGMR 回显）
-                let ok = !at_exec_failed(&raw) && raw.contains("OK");
+                let ok = !at_exec_failed(&raw) && raw.lines().any(|l| l.trim() == "OK");
                 ImeiParseResult {
                     kind: "write".to_string(),
                     success: ok,
@@ -430,6 +472,13 @@ pub async fn handle_at_request(
                 return;
             }
             let driver = sanitize_at_param(&driver);
+            if !matches!(driver.as_str(), "r8125" | "r8168" | "aqc107") {
+                let _ = req.resp_tx.send(serde_json::json!({
+                    "type": "eth_res",
+                    "data": { "success": false, "msg": format!("不支持的网卡驱动: {}", driver) }
+                }));
+                return;
+            }
             push_log(
                 "INFO",
                 "Actor",
@@ -481,6 +530,20 @@ pub async fn handle_at_request(
             }));
         }
         AtAction::SetIpptConfig { mode } => {
+            if backend.device_profile().is_mt5700() {
+                let _ = req.resp_tx.send(serde_json::json!({
+                    "type": "ippt_res",
+                    "data": { "success": false, "msg": "MT5700M 不支持 Quectel AT+QMAP IP 直通指令" }
+                }));
+                return;
+            }
+            if !matches!(mode.as_str(), "dmz" | "nat") {
+                let _ = req.resp_tx.send(serde_json::json!({
+                    "type": "ippt_res",
+                    "data": { "success": false, "msg": format!("无效的直通模式 (仅支持 dmz/nat): {}", mode) }
+                }));
+                return;
+            }
             push_log(
                 "INFO",
                 "Actor",
